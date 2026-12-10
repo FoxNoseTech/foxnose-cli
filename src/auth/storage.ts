@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { StoredTokens } from '../sdk/types.js';
 import { readConfig } from '../config/store.js';
@@ -13,6 +14,12 @@ export interface CredentialStore {
   get(id: string): Promise<StoredTokens | null>;
   set(id: string, tokens: StoredTokens): Promise<StoreKind>;
   delete(id: string): Promise<void>;
+  /** The entry in one backend only. Throws when that backend cannot be read. */
+  getFrom(kind: StoreKind, id: string): Promise<StoredTokens | null>;
+  /** Writes one backend only, leaving the other untouched. */
+  setIn(kind: StoreKind, id: string, tokens: StoredTokens): Promise<void>;
+  /** Removes the entry from one backend only. */
+  deleteFrom(kind: StoreKind, id: string): Promise<void>;
 }
 
 /** The part of `@napi-rs/keyring` the CLI uses. */
@@ -56,12 +63,17 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
   const entry = async (id: string): Promise<KeyringEntry> => {
     const keyring = await loadKeyring();
     if (!keyring) throw new KeychainModuleMissing('keychain module unavailable');
-    return new keyring.Entry(SERVICE, id);
+    return new keyring.Entry(SERVICE, account(id));
   };
+
+  // The keychain is per OS user, while locks and config are per config directory: two
+  // directories must not share an entry, or their refreshes would not exclude each other.
+  const account = (id: string) =>
+    `${id}|${createHash('sha256').update(configDir(env)).digest('hex').slice(0, 16)}`;
 
   const unreadable = () =>
     new CliError(
-      'The OS keychain could not be read; your sign-in is stored there. Try again, or run foxnose login --insecure-storage.',
+      'The OS keychain could not be used; your sign-in is stored there. Try again, run foxnose login --insecure-storage, or foxnose logout --force.',
       { exitCode: 1, code: 'keychain_unavailable' },
     );
 
@@ -95,11 +107,18 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
     async set(id: string, tokens: StoredTokens): Promise<void> {
       (await entry(id)).setPassword(JSON.stringify(tokens));
     },
+    /** A failed delete is an error unless the entry is provably absent or cannot exist. */
     async delete(id: string): Promise<void> {
       try {
         (await entry(id)).deletePassword();
       } catch {
-        /* nothing to delete, or no keychain */
+        const presence = await keychainPresence(id);
+        if (
+          presence === 'present' ||
+          (presence === 'unknown' && recordedStore(id) === 'keychain')
+        ) {
+          throw unreadable();
+        }
       }
     },
   };
@@ -193,9 +212,14 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
 
       if (opts.insecureStorage) {
         // An explicit choice of the file: move the entry, and make sure no copy stays behind.
-        // If the keychain may hold the old entry but cannot be reached, it cannot be removed.
-        if (inKeychain === 'unknown' && recordedStore(id) === 'keychain') throw unreadable();
+        // A keychain that cannot be reached cannot be cleaned, and must not trap the user: the
+        // file is written and the old entry, if any, is left for a later logout to remove.
         await file.set(id, tokens);
+        if (inKeychain === 'unknown' && recordedStore(id) === 'keychain') {
+          opts.warn(
+            'The OS keychain could not be reached, so an older sign-in stored there was not removed.',
+          );
+        }
         if (inKeychain === 'present') {
           try {
             (await entry(id)).deletePassword();
@@ -236,8 +260,29 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
     },
 
     async delete(id) {
-      await keychain.delete(id);
+      let failure: unknown;
+      try {
+        await keychain.delete(id);
+      } catch (err) {
+        failure = err;
+      }
       await file.delete(id);
+      if (failure !== undefined) throw failure;
+    },
+
+    getFrom(kind, id) {
+      return kind === 'file' ? file.get(id) : keychain.get(id);
+    },
+    async setIn(kind, id, tokens) {
+      if (kind === 'file') return file.set(id, tokens);
+      try {
+        await keychain.set(id, tokens);
+      } catch {
+        throw unreadable();
+      }
+    },
+    deleteFrom(kind, id) {
+      return kind === 'file' ? file.delete(id) : keychain.delete(id);
     },
   };
 }

@@ -32,6 +32,14 @@ function fsyncDir(dir: string): void {
   }
 }
 
+/** The file exists but is not valid JSON. Other read failures are not corruption. */
+export class CorruptFileError extends CliError {
+  constructor(readonly path: string) {
+    super(`${path} is unreadable; run foxnose login again`, { exitCode: 1 });
+    this.name = 'CorruptFileError';
+  }
+}
+
 /** Reads a JSON file. Returns undefined if it does not exist; throws CliError exit 1 if it does not parse. */
 export function readJsonFile<T>(path: string): T | undefined {
   let raw: string;
@@ -39,12 +47,13 @@ export function readJsonFile<T>(path: string): T | undefined {
     raw = readFileSync(path, 'utf8');
   } catch (err) {
     if (isErrno(err, 'ENOENT')) return undefined;
-    throw err;
+    const code = (err as NodeJS.ErrnoException)?.code ?? 'unknown error';
+    throw new CliError(`${path} could not be read (${code})`, { exitCode: 1 });
   }
   try {
     return JSON.parse(raw) as T;
   } catch {
-    throw new CliError(`${path} is unreadable; run foxnose login again`, { exitCode: 1 });
+    throw new CorruptFileError(path);
   }
 }
 
@@ -66,7 +75,8 @@ export async function updateJsonFile<T>(
       let current: T | undefined;
       try {
         current = readJsonFile<T>(path);
-      } catch {
+      } catch (err) {
+        if (!(err instanceof CorruptFileError)) throw err;
         const moved = `${path}.corrupt-${Math.floor(Date.now() / 1000)}`;
         renameSync(path, moved);
         throw new CliError(

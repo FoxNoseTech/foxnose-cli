@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { normalizeOrigin } from '../src/config/paths.js';
 import { requireEnv, resolveContext } from '../src/config/context.js';
 import {
   profileId,
@@ -106,8 +107,26 @@ describe('resolveContext', () => {
 
 describe('profileId', () => {
   it('keys by origin, so http and https differ and paths are dropped', () => {
-    expect(profileId('http://x.test', 'o')).not.toBe(profileId('https://x.test', 'o'));
+    expect(profileId('http://localhost:3000', 'o')).not.toBe(
+      profileId('https://localhost:3000', 'o'),
+    );
     expect(profileId('https://x.test/some/path', 'o')).toBe('https://x.test|o');
+  });
+});
+
+describe('API origins', () => {
+  it('accepts http only for loopback hosts', () => {
+    for (const ok of [
+      'http://127.0.0.1:8000',
+      'http://localhost',
+      'http://[::1]:9',
+      'https://api.x.test',
+    ]) {
+      expect(() => normalizeOrigin(ok)).not.toThrow();
+    }
+    for (const bad of ['http://api.example.com', 'http://10.0.0.5', 'ftp://localhost']) {
+      expect(() => normalizeOrigin(bad)).toThrowError(expect.objectContaining({ exitCode: 2 }));
+    }
   });
 });
 

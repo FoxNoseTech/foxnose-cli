@@ -1,10 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
-  linkSync,
   openSync,
   readFileSync,
-  renameSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -31,6 +29,17 @@ export interface LockOptions {
   /** Tests turn the heartbeat off to model a holder that stalled. */
   heartbeat?: boolean;
 }
+
+/** What a lock holder can ask of its own lock. */
+export interface LockHandle {
+  /** True while the lock file still carries this holder's token. */
+  stillHeld(): boolean;
+  /** Refreshes the lock's mtime, for use after a call that may have blocked. */
+  touch(): void;
+}
+
+/** A break file older than this belongs to a breaker that died. */
+const BREAK_ABANDONED_MS = 10_000;
 
 interface LockInfo {
   token: string;
@@ -68,7 +77,7 @@ function isErrno(err: unknown, code: string): boolean {
  */
 export async function withLock<T>(
   name: string,
-  fn: () => Promise<T>,
+  fn: (handle: LockHandle) => Promise<T>,
   opts: LockOptions = {},
 ): Promise<T> {
   const now = opts.now ?? Date.now;
@@ -87,7 +96,7 @@ export async function withLock<T>(
     try {
       fd = openSync(lockPath, 'wx', 0o600);
     } catch (err) {
-      if (isErrno(err, 'EEXIST')) return false;
+      if (isErrno(err, 'EEXIST') || isErrno(err, 'ENOENT')) return false;
       throw err;
     }
     try {
@@ -95,53 +104,89 @@ export async function withLock<T>(
     } finally {
       closeSync(fd);
     }
-    const stamp = new Date(now());
-    utimesSync(lockPath, stamp, stamp);
+    try {
+      const stamp = new Date(now());
+      utimesSync(lockPath, stamp, stamp);
+    } catch (err) {
+      // The lock was taken from us before it was even stamped.
+      if (isErrno(err, 'ENOENT')) return false;
+      throw err;
+    }
     return true;
   };
 
-  /** Returns the token of a stale lock, or null when the lock is live. */
-  const staleToken = (): string | null | undefined => {
+  /** Whether the lock at `lockPath` is dead: its holder's pid is gone, or its mtime is old. */
+  const isStale = (held: LockInfo | null): boolean | undefined => {
     let mtimeMs: number;
     try {
       mtimeMs = statSync(lockPath).mtimeMs;
     } catch {
       return undefined; // vanished: just try again
     }
-    const held = readInfo(lockPath);
     const deadHolder = held !== null && held.host === host && !alive(held.pid);
-    if (deadHolder || now() - mtimeMs > staleMs) return held?.token ?? '';
-    return null;
+    return deadHolder || now() - mtimeMs > staleMs;
   };
 
-  const breakStale = (observed: string): void => {
-    const moved = `${lockPath}.${token}.stale`;
+  /** Returns the token of a stale lock, '' if it carries none, or null when the lock is live. */
+  const staleToken = (): string | null | undefined => {
+    const held = readInfo(lockPath);
+    const stale = isStale(held);
+    if (stale === undefined) return undefined;
+    return stale ? (held?.token ?? '') : null;
+  };
+
+  const breakPath = `${lockPath}.break`;
+
+  /**
+   * Removes the lock only if it still carries `observed` and is still stale. Breakers take
+   * turns on a second file, so a lock that a waiter has just acquired is never removed by a
+   * breaker that looked at the old one. Returns false when another breaker is at work.
+   */
+  const breakStale = (observed: string): boolean => {
+    let fd: number;
     try {
-      renameSync(lockPath, moved);
-    } catch {
-      return; // someone else broke it first
+      fd = openSync(breakPath, 'wx', 0o600);
+    } catch (err) {
+      if (isErrno(err, 'EEXIST')) {
+        // A breaker that died mid-way leaves this file behind; it is abandoned when old.
+        try {
+          if (now() - statSync(breakPath).mtimeMs > BREAK_ABANDONED_MS) unlinkSync(breakPath);
+        } catch {
+          /* gone already */
+        }
+      }
+      return false;
     }
-    const taken = readInfo(moved);
-    if (taken && taken.token !== observed && observed !== '') {
-      // A fresh lock was swapped in between the check and the rename: put it back.
+    try {
+      const stamp = new Date(now());
       try {
-        linkSync(moved, lockPath);
+        utimesSync(breakPath, stamp, stamp);
       } catch {
-        /* the lock was re-created meanwhile; the displaced holder will notice at release */
+        /* a stale break file was removed under us: the checks below still hold */
+      }
+      const held = readInfo(lockPath);
+      if ((held?.token ?? '') === observed && isStale(held) === true) {
+        // Read again after the stat: a lock replaced in between carries another token.
+        if ((readInfo(lockPath)?.token ?? '') === observed) unlinkSync(lockPath);
+      }
+    } catch (err) {
+      if (!isErrno(err, 'ENOENT')) throw err;
+    } finally {
+      closeSync(fd);
+      try {
+        unlinkSync(breakPath);
+      } catch {
+        /* already gone */
       }
     }
-    try {
-      unlinkSync(moved);
-    } catch {
-      /* already gone */
-    }
+    return true;
   };
 
   const deadline = now() + waitMs;
   while (!tryAcquire()) {
     const stale = staleToken();
     if (typeof stale === 'string') {
-      breakStale(stale);
+      if (!breakStale(stale)) await sleep(Math.min(pollMs, 20));
       continue;
     }
     if (stale === undefined) continue;
@@ -154,21 +199,21 @@ export async function withLock<T>(
     await sleep(pollMs);
   }
 
-  const timer =
-    opts.heartbeat === false
-      ? undefined
-      : setInterval(() => {
-          try {
-            const stamp = new Date(now());
-            utimesSync(lockPath, stamp, stamp);
-          } catch {
-            /* the lock was taken from us; release will notice */
-          }
-        }, opts.heartbeatMs ?? 2000);
+  const touch = (): void => {
+    try {
+      const stamp = new Date(now());
+      utimesSync(lockPath, stamp, stamp);
+    } catch {
+      /* the lock was taken from us; stillHeld() reports it */
+    }
+  };
+  const stillHeld = (): boolean => readInfo(lockPath)?.token === token;
+
+  const timer = opts.heartbeat === false ? undefined : setInterval(touch, opts.heartbeatMs ?? 2000);
   timer?.unref();
 
   try {
-    return await fn();
+    return await fn({ stillHeld, touch });
   } finally {
     if (timer) clearInterval(timer);
     if (readInfo(lockPath)?.token === token) {

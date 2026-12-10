@@ -9,6 +9,7 @@ import {
 import {
   plainErrors,
   type ErrorFactory,
+  type LockHandle,
   type LockRunner,
   type SessionDeps,
   type StoredTokens,
@@ -66,17 +67,21 @@ export class TokenSession {
     if (stored.accessExpiresAt - this.now() > REFRESH_WINDOW_MS) {
       return (this.currentToken = stored.accessToken);
     }
-    const token = await this.lock(refreshLockName(this.profileId), () => this.locked(null));
+    const token = await this.lock(refreshLockName(this.profileId), (held) =>
+      this.locked(null, held),
+    );
     return (this.currentToken = token);
   }
 
   /** `rejected` is the access token core refused with a 401. */
   async forceRefresh(rejected: string): Promise<string> {
-    const token = await this.lock(refreshLockName(this.profileId), () => this.locked(rejected));
+    const token = await this.lock(refreshLockName(this.profileId), (held) =>
+      this.locked(rejected, held),
+    );
     return (this.currentToken = token);
   }
 
-  private async locked(rejected: string | null): Promise<string> {
+  private async locked(rejected: string | null, held: LockHandle): Promise<string> {
     const stored = await this.store.get(this.profileId);
     if (!stored) throw this.notLoggedIn();
 
@@ -93,21 +98,35 @@ export class TokenSession {
       throw this.errors.create(UNKNOWN_ADVICE, { exitCode: 3, code: 'refresh_unknown' });
     }
 
-    return this.refresh(stored);
+    return this.refresh(stored, held);
   }
 
-  private async refresh(stored: StoredTokens): Promise<string> {
+  private assertHeld(held: LockHandle): void {
+    if (!held.stillHeld()) {
+      throw this.errors.create('Another foxnose process took over; try again.', {
+        exitCode: 1,
+        code: 'lock_lost',
+      });
+    }
+  }
+
+  private async refresh(stored: StoredTokens, held: LockHandle): Promise<string> {
     const clean: StoredTokens = {
       accessToken: stored.accessToken,
       refreshToken: stored.refreshToken,
       accessExpiresAt: stored.accessExpiresAt,
     };
+    // A holder that stalled (a keychain prompt, a suspended process) may have lost the lock to
+    // a process that already rotated the token: stop before anything is written or sent.
+    this.assertHeld(held);
     // The marker must be durable before the request leaves: a crash after it is sent must
     // still find the marker.
     await this.store.set(this.profileId, {
       ...clean,
       refreshing: { startedAt: this.now(), refreshTokenHash: sha256Hex(stored.refreshToken) },
     });
+    held.touch();
+    this.assertHeld(held);
 
     let tokens: TokenResponse;
     try {
@@ -142,8 +161,8 @@ export class TokenSession {
         accessExpiresAt: this.now() + tokens.expiresIn * 1000,
       });
     } catch {
-      // The old refresh token is consumed and the new pair was not saved: keep the marker.
-      throw this.errors.create(UNKNOWN_ADVICE, { exitCode: 1, code: 'refresh_unknown' });
+      // The old refresh token is consumed and the new pair was not saved: the marker stays, so
+      // the next run asks for a login. This run still has a working access token.
     }
     return tokens.accessToken;
   }

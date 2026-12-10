@@ -19,7 +19,13 @@ export interface TokenStore {
 }
 
 /** Runs `fn` while holding a cross-process lock of this name. */
-export type LockRunner = <T>(name: string, fn: () => Promise<T>) => Promise<T>;
+export type LockRunner = <T>(name: string, fn: (lock: LockHandle) => Promise<T>) => Promise<T>;
+
+/** What the holder of a lock can ask about it while it holds it. */
+export interface LockHandle {
+  stillHeld(): boolean;
+  touch(): void;
+}
 
 export interface ErrorSpec {
   exitCode: number;

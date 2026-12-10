@@ -214,7 +214,7 @@ describe('a refresh whose outcome is unknown', () => {
     };
     const lock =
       (heartbeat: boolean) =>
-      <T>(name: string, fn: () => Promise<T>) =>
+      <T>(name: string, fn: Parameters<typeof withLock<T>>[1]) =>
         withLock(name, fn, { dir, heartbeat, waitMs: 120_000 });
     const mk = (heartbeat: boolean) =>
       new TokenSession(PROFILE, store, stubOAuth as never, {
@@ -232,6 +232,111 @@ describe('a refresh whose outcome is unknown', () => {
     expect(refreshes).toBe(1);
     release();
     await vi.advanceTimersByTimeAsync(1000);
+  });
+});
+
+describe('a holder that stalls and loses the lock', () => {
+  /** A store whose nth call of `op` blocks until released; the stalled holder runs no heartbeat. */
+  function stallable(op: 'get' | 'set', nth: number) {
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const wrapped = {
+      get: async (id: string) => {
+        const value = await store.get(id);
+        // The read finishes, then the process stalls before it can use the value.
+        if (op === 'get' && ++calls === nth) await gate;
+        return value;
+      },
+      set: async (id: string, v: StoredTokens) => {
+        if (op === 'set' && ++calls === nth) await gate;
+        return store.set(id, v);
+      },
+      delete: (id: string) => store.delete(id),
+    };
+    return { wrapped, release };
+  }
+  const mk = (st: unknown, heartbeat: boolean) =>
+    createTokenSession({
+      profileId: PROFILE,
+      apiUrl: core.origin,
+      env,
+      store: st as CredentialStore,
+      fetchImpl: fetch,
+      lockOptions: { staleMs: 300, pollMs: 20, heartbeat },
+    });
+
+  it('stalling before the marker write: the other process refreshes, the first sends nothing', async () => {
+    const t = await seedExpired();
+    // Call 1 is the unlocked read; call 2 is the read under the lock.
+    const { wrapped, release } = stallable('get', 2);
+    const first = mk(wrapped, false)
+      .getAccessToken()
+      .then(
+        () => 'ok',
+        (e) => e.code as string,
+      );
+    await new Promise((r) => setTimeout(r, 50));
+    const second = await mk(store, true)
+      .getAccessToken()
+      .then(
+        () => 'ok',
+        (e) => e.code as string,
+      );
+    release();
+    expect(second).toBe('ok');
+    expect(await first).toBe('lock_lost');
+    expect(core.refreshCount()).toBe(1);
+    expect(core.grantAlive(t.grant)).toBe(true);
+    const stored = (await store.get(PROFILE)) as StoredTokens;
+    expect(stored.refreshToken).not.toBe(t.refreshToken);
+    expect(stored.refreshing).toBeUndefined();
+  });
+
+  it('stalling inside the marker write: the first still never sends the consumed token', async () => {
+    const t = await seedExpired();
+    const { wrapped, release } = stallable('set', 1);
+    const first = mk(wrapped, false)
+      .getAccessToken()
+      .then(
+        () => 'ok',
+        (e) => e.code as string,
+      );
+    await new Promise((r) => setTimeout(r, 50));
+    const second = await mk(store, true)
+      .getAccessToken()
+      .then(
+        () => 'ok',
+        (e) => e.code as string,
+      );
+    release();
+    expect(second).toBe('ok');
+    expect(await first).toBe('lock_lost');
+    expect(core.refreshCount()).toBe(1);
+    expect(core.grantAlive(t.grant)).toBe(true);
+  });
+});
+
+describe('a refresh whose result cannot be saved', () => {
+  it('keeps the marker but hands this run the new access token', async () => {
+    const t = await seedExpired();
+    let writes = 0;
+    const failing = {
+      get: (id: string) => store.get(id),
+      delete: (id: string) => store.delete(id),
+      set: async (id: string, v: StoredTokens) => {
+        writes += 1;
+        if (writes === 2) throw new Error('disk full');
+        return store.set(id, v);
+      },
+    };
+    const token = await session({ store: failing as never }).getAccessToken();
+    expect(token).not.toBe(t.accessToken);
+    expect(core.accessTokens.has(token)).toBe(true);
+    expect(((await store.get(PROFILE)) as StoredTokens).refreshing).toBeDefined();
+    // The next run refuses to send the consumed refresh token again.
+    await expect(session().getAccessToken()).rejects.toMatchObject({ code: 'refresh_unknown' });
+    expect(core.refreshCount()).toBe(1);
   });
 });
 

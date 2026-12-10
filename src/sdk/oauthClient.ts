@@ -233,6 +233,18 @@ export class OAuthClient {
         res.status,
       );
     }
+    const grant = body as {
+      user?: { email?: unknown };
+      organization?: { key?: unknown; name?: unknown };
+    };
+    if (
+      typeof grant.user?.email !== 'string' ||
+      typeof grant.organization?.key !== 'string' ||
+      grant.organization.key === '' ||
+      typeof grant.organization.name !== 'string'
+    ) {
+      throw this.fail('The server returned an unexpected sign-in response');
+    }
     return body as never;
   }
 }

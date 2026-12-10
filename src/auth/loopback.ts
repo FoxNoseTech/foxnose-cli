@@ -7,14 +7,27 @@ export interface LoopbackOptions {
   state: string;
   issuer: string;
   timeoutMs: number;
+  /** Where the browser goes once the sign-in is stored; without it, a local page says so. */
+  signedInUrl?: string;
 }
+
+export type LoginOutcome = 'signed-in' | 'failed';
 
 export interface Loopback {
   redirectUri: string;
   /** Settles once: the code, or a CliError. */
   result: Promise<{ code: string }>;
+  /**
+   * Answers the browser that delivered the code, once the login knows how it ended: a
+   * redirect to `signedInUrl` (or a local page) when signed in, a local page when not. Only
+   * the first call counts; `close` answers "failed" if nothing did.
+   */
+  finish(outcome: LoginOutcome): void;
   close(): Promise<void>;
 }
+
+const SIGNED_IN = 'Signed in to FoxNose CLI. You can return to your terminal and close this tab.';
+const FAILED = 'Sign-in failed. Your terminal says why. You can close this tab.';
 
 const HEADERS = {
   'cache-control': 'no-store',
@@ -84,6 +97,22 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   // A rejection before anyone awaits the result must not crash the process.
   result.catch(() => {});
 
+  // The browser's request that delivered the code, answered once the login has ended.
+  let held: ServerResponse | undefined;
+  let finished = false;
+  const finish = (outcome: LoginOutcome): void => {
+    if (finished || !held) return;
+    finished = true;
+    const res = held;
+    if (outcome === 'signed-in' && opts.signedInUrl) {
+      // the URL carries nothing of the sign-in; no-referrer keeps the callback URL from it
+      res.writeHead(302, { ...HEADERS, location: opts.signedInUrl });
+      res.end();
+    } else {
+      page(res, 200, outcome === 'signed-in' ? SIGNED_IN : FAILED);
+    }
+  };
+
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (settled) return page(res, 404, 'Not found');
     const target = req.url ?? '';
@@ -136,7 +165,7 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
             }),
       );
     }
-    page(res, 200, 'Signed in. You can close this tab.');
+    held = res;
     settle({ code: codes[0] as string });
   });
   server.on('clientError', (_err, socket) => {
@@ -157,6 +186,7 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
+    finish('failed');
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       // Let a response that is being written finish, then drop idle connections.
@@ -169,5 +199,5 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   }, opts.timeoutMs);
   timer.unref();
 
-  return { redirectUri: `http://127.0.0.1:${port}/callback`, result, close };
+  return { redirectUri: `http://127.0.0.1:${port}/callback`, result, finish, close };
 }

@@ -4,7 +4,7 @@ import { readConfig, updateConfig, type Config } from '../config/store.js';
 import type { Io } from '../io.js';
 import { CliError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
-import type { StoredTokens } from '../sdk/types.js';
+import { fingerprint, type StoredTokens } from '../sdk/types.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import { refreshLockName } from '../sdk/tokenSession.js';
 import type { CommandRegistrar } from './index.js';
@@ -54,12 +54,14 @@ export async function runLogout(
   await withGuardedFetch(ctx.apiUrl, deps, async (fetchImpl) => {
     const oauth = oauthClient(ctx.apiUrl, fetchImpl);
     for (const id of ids) {
-      await lock(refreshLockName(id), async () => {
+      await lock(refreshLockName(id), async (held) => {
         let tokens: StoredTokens | null = null;
+        let readable = true;
         try {
           tokens = await store.get(id);
         } catch (err) {
           if (!flags.force) throw err;
+          readable = false;
           warn(
             'The stored sign-in could not be read, so it was not revoked and may stay valid until it expires; revoke it in the dashboard.',
           );
@@ -93,11 +95,33 @@ export async function runLogout(
             }
           }
         }
-        try {
-          await store.delete(id);
-        } catch (err) {
-          if (!flags.force) throw err;
-          warn('The stored sign-in could not be removed from the OS keychain; remove it by hand.');
+        if (readable) {
+          // Remove only the entry that was revoked: one stored since is someone else's.
+          let removed: boolean;
+          try {
+            removed =
+              held.stillHeld() && (await store.compareAndSet(id, fingerprint(tokens), null));
+          } catch (err) {
+            if (!flags.force) throw err;
+            warn(
+              'The stored sign-in could not be removed from the OS keychain; remove it by hand.',
+            );
+            removed = true;
+          }
+          if (!removed) {
+            throw new CliError('The sign-in changed while logging out; run foxnose logout again', {
+              exitCode: 1,
+              code: 'lock_lost',
+            });
+          }
+        } else {
+          try {
+            await store.delete(id);
+          } catch {
+            warn(
+              'The stored sign-in could not be removed from the OS keychain; remove it by hand.',
+            );
+          }
         }
         await updateConfig((cfg: Config) => withoutProfile(cfg, id), io.env);
       });

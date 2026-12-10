@@ -3,6 +3,7 @@ import { openStore, type CredentialStore, type KeyringLike } from '../auth/stora
 import type { Io } from '../io.js';
 import { installFetchGuard } from '../net/fetchGuard.js';
 import { OAuthClient } from '../sdk/oauthClient.js';
+import type { LockRunner } from '../sdk/types.js';
 import { withLock, type LockOptions } from '../util/lock.js';
 import { configDir } from '../config/paths.js';
 import { updateConfig, type Config } from '../config/store.js';
@@ -34,9 +35,8 @@ export function openCredentialStore(
   });
 }
 
-export function lockRunner(io: Io, deps: SessionCommandDeps) {
-  return <T>(name: string, fn: () => Promise<T>): Promise<T> =>
-    withLock(name, fn, { dir: configDir(io.env), ...deps.lockOptions });
+export function lockRunner(io: Io, deps: SessionCommandDeps): LockRunner {
+  return (name, fn) => withLock(name, fn, { dir: configDir(io.env), ...deps.lockOptions });
 }
 
 /** Runs `fn` with a fetch that only reaches `apiOrigin` and follows no redirect. */

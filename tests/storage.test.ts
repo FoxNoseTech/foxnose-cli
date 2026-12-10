@@ -1,10 +1,12 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { openStore, type KeyringLike, type StoredTokens } from '../src/auth/storage.js';
+import { fingerprint } from '../src/sdk/types.js';
 import { profileId, updateConfig } from '../src/config/store.js';
 
 let dir: string;
@@ -23,7 +25,7 @@ const tokens = (n: string): StoredTokens => ({
 const credsPath = () => join(dir, 'credentials.json');
 /** The keychain account of a profile: bound to the config directory as well. */
 const account = (id: string, d = dir) =>
-  `foxnose-cli/${id}|${createHash('sha256').update(d).digest('hex').slice(0, 16)}`;
+  `foxnose-cli/${id}|${createHash('sha256').update(realpathSync(d)).digest('hex').slice(0, 16)}`;
 
 const throwingKeyring: KeyringLike = {
   Entry: class {
@@ -334,6 +336,36 @@ describe('keychain accounts and deletes', () => {
     } finally {
       rmSync(dir2, { recursive: true, force: true });
     }
+  });
+
+  it('the same directory spelled differently shares one entry', async () => {
+    const { keyring } = fakeKeyring();
+    const link = `${dir}-link`;
+    symlinkSync(dir, link);
+    try {
+      const a = openStore({ keyring, warn: () => {}, env });
+      const b = openStore({ keyring, warn: () => {}, env: { FOXNOSE_CONFIG_DIR: `${link}/` } });
+      await a.set('p|o', tokens('a'));
+      expect((await b.get('p|o'))?.accessToken).toBe('fxm_a');
+    } finally {
+      rmSync(link, { force: true });
+    }
+  });
+
+  it('compareAndSet writes only while the entry still matches', async () => {
+    const { keyring } = fakeKeyring();
+    const store = openStore({ keyring, warn: () => {}, env });
+    expect(await store.compareAndSet('a', 'absent', tokens('1'))).toBe(true);
+    expect(await store.compareAndSet('a', 'absent', tokens('2'))).toBe(false);
+    expect(await store.compareAndSet('a', fingerprint(tokens('9')), tokens('3'))).toBe(false);
+    expect((await store.get('a'))?.refreshToken).toBe('fxmr_1');
+    expect(await store.compareAndSet('a', fingerprint(tokens('1')), tokens('4'))).toBe(true);
+    // A different marker is a different entry.
+    const marked = { ...tokens('4'), refreshing: { startedAt: 1, refreshTokenHash: 'h' } };
+    expect(await store.compareAndSet('a', fingerprint(tokens('4')), marked)).toBe(true);
+    expect(await store.compareAndSet('a', fingerprint(tokens('4')), null)).toBe(false);
+    expect(await store.compareAndSet('a', fingerprint(marked), null)).toBe(true);
+    expect(await store.get('a')).toBeNull();
   });
 
   it('a failed keychain delete of a present entry is an error, and the file copy still goes', async () => {

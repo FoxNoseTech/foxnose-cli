@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { join } from 'node:path';
-import type { StoredTokens } from '../sdk/types.js';
+import { matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
+import { withLock } from '../util/lock.js';
 import { readConfig } from '../config/store.js';
 import { CliError } from '../output/errors.js';
 import { readJsonFile, updateJsonFile } from '../config/files.js';
@@ -14,6 +17,8 @@ export interface CredentialStore {
   get(id: string): Promise<StoredTokens | null>;
   set(id: string, tokens: StoredTokens): Promise<StoreKind>;
   delete(id: string): Promise<void>;
+  /** Conditional replace or (null) delete; see `TokenStore.compareAndSet`. */
+  compareAndSet(id: string, expected: ExpectedEntry, next: StoredTokens | null): Promise<boolean>;
   /** The entry in one backend only. Throws when that backend cannot be read. */
   getFrom(kind: StoreKind, id: string): Promise<StoredTokens | null>;
   /** Writes one backend only, leaving the other untouched. */
@@ -68,8 +73,16 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
 
   // The keychain is per OS user, while locks and config are per config directory: two
   // directories must not share an entry, or their refreshes would not exclude each other.
+  const canonicalDir = (): string => {
+    const dir = resolve(configDir(env));
+    try {
+      return realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  };
   const account = (id: string) =>
-    `${id}|${createHash('sha256').update(configDir(env)).digest('hex').slice(0, 16)}`;
+    `${id}|${createHash('sha256').update(canonicalDir()).digest('hex').slice(0, 16)}`;
 
   const unreadable = () =>
     new CliError(
@@ -176,7 +189,7 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
     }
   };
 
-  return {
+  const store: CredentialStore = {
     async get(id) {
       const recorded = recordedStore(id);
       let keychainError: unknown;
@@ -270,6 +283,32 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
       if (failure !== undefined) throw failure;
     },
 
+    /**
+     * Read, compare and write as one critical section under a short lock of its own, so a
+     * writer that was stalled and resumed cannot overwrite what another process stored since.
+     */
+    async compareAndSet(id, expected, next) {
+      const name = `cas-${createHash('sha256').update(account(id)).digest('hex').slice(0, 24)}`;
+      return withLock(
+        name,
+        async () => {
+          let current: StoredTokens | null = null;
+          try {
+            current = await store.get(id);
+          } catch (err) {
+            // Nothing is known about an unreachable keychain: only a write that expects
+            // nothing may go on, and the write itself reports what it cannot do.
+            if (expected !== 'absent') throw err;
+          }
+          if (!matchesEntry(current, expected)) return false;
+          if (next === null) await store.delete(id);
+          else await store.set(id, next);
+          return true;
+        },
+        { dir: configDir(env) },
+      );
+    },
+
     getFrom(kind, id) {
       return kind === 'file' ? file.get(id) : keychain.get(id);
     },
@@ -285,4 +324,5 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
       return kind === 'file' ? file.delete(id) : keychain.delete(id);
     },
   };
+  return store;
 }

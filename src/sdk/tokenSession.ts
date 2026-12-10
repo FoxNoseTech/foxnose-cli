@@ -7,6 +7,7 @@ import {
   type TokenResponse,
 } from './oauthClient.js';
 import {
+  fingerprint,
   plainErrors,
   type ErrorFactory,
   type LockHandle,
@@ -101,13 +102,15 @@ export class TokenSession {
     return this.refresh(stored, held);
   }
 
+  private lockLost(): Error {
+    return this.errors.create('Another foxnose process took over; try again.', {
+      exitCode: 1,
+      code: 'lock_lost',
+    });
+  }
+
   private assertHeld(held: LockHandle): void {
-    if (!held.stillHeld()) {
-      throw this.errors.create('Another foxnose process took over; try again.', {
-        exitCode: 1,
-        code: 'lock_lost',
-      });
-    }
+    if (!held.stillHeld()) throw this.lockLost();
   }
 
   private async refresh(stored: StoredTokens, held: LockHandle): Promise<string> {
@@ -121,26 +124,32 @@ export class TokenSession {
     this.assertHeld(held);
     // The marker must be durable before the request leaves: a crash after it is sent must
     // still find the marker.
-    await this.store.set(this.profileId, {
+    const marked: StoredTokens = {
       ...clean,
       refreshing: { startedAt: this.now(), refreshTokenHash: sha256Hex(stored.refreshToken) },
-    });
+    };
+    // Every write below is conditional: a process that stalled inside a write and resumed
+    // after losing the lock finds a different entry and writes nothing.
+    if (!(await this.store.compareAndSet(this.profileId, fingerprint(stored), marked))) {
+      throw this.lockLost();
+    }
     held.touch();
     this.assertHeld(held);
+    const ours = fingerprint(marked);
 
     let tokens: TokenResponse;
     try {
       tokens = await this.oauth.refresh(stored.refreshToken);
     } catch (err) {
       if (err instanceof RefreshRejected) {
-        await this.store.delete(this.profileId);
+        if (!(await this.store.compareAndSet(this.profileId, ours, null))) throw this.lockLost();
         throw this.errors.create('Your sign-in has expired or was revoked. Run foxnose login.', {
           exitCode: 3,
           code: 'not_authenticated',
         });
       }
       if (err instanceof RefreshNotAttempted) {
-        await this.store.set(this.profileId, clean);
+        if (!(await this.store.compareAndSet(this.profileId, ours, clean))) throw this.lockLost();
         throw this.errors.create(
           `The token refresh was refused (${err.error}). Try again shortly.`,
           {
@@ -155,7 +164,9 @@ export class TokenSession {
     }
 
     try {
-      await this.store.set(this.profileId, {
+      // If another process replaced the entry meanwhile, theirs stays and this run just uses
+      // the token it was given.
+      await this.store.compareAndSet(this.profileId, ours, {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         accessExpiresAt: this.now() + tokens.expiresIn * 1000,

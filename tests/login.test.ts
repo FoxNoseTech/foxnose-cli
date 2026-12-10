@@ -726,6 +726,60 @@ describe('the loopback listener', () => {
   });
 });
 
+describe('a login that loses its turn', () => {
+  it('stalled past the lock threshold while another process refreshes: neither side clobbers the other', async () => {
+    const old = await h.seed({ expired: true });
+    const dir = h.dir;
+    const { createTokenSession } = await import('../src/auth/credentials.js');
+    const { code, io } = await login(async (u) => void (await approve(u)), [], {
+      // This holder never heartbeats, so its lock goes stale while it is stalled.
+      lockOptions: { pollMs: 10, heartbeat: false, staleMs: 250 },
+      beforeWrite: async () => {
+        await new Promise((r) => setTimeout(r, 400));
+        // Meanwhile another process broke the lock, refreshed and stored the rotated pair.
+        const other = createTokenSession({
+          profileId: h.id,
+          apiUrl: h.core.origin,
+          env: { FOXNOSE_CONFIG_DIR: dir },
+          store: h.store,
+          fetchImpl: fetch,
+          lockOptions: { pollMs: 10, staleMs: 250 },
+        });
+        await other.getAccessToken();
+      },
+    });
+    expect(code).toBe(1);
+    expect(errorOf(io).error.message).toContain('took over');
+    expect(h.core.refreshCount()).toBe(1);
+    const stored = await h.store.get(h.id);
+    const rotated = [...h.core.refreshTokens.entries()].find(
+      ([t, v]) => v.grant === old.grant && t !== old.refreshToken,
+    )![0];
+    expect(stored?.refreshToken).toBe(rotated);
+    const fresh = h.core.exchanged[0]!;
+    expect(h.core.grantAlive(fresh.grant)).toBe(false);
+    expect(h.core.grantAlive(old.grant)).toBe(true);
+  });
+
+  it('an entry stored by someone else after the capture is left alone', async () => {
+    await h.seed();
+    const other = h.core.issue();
+    const { code } = await login(async (u) => void (await approve(u)), [], {
+      beforeWrite: async () => {
+        await h.store.set(h.id, {
+          accessToken: other.accessToken,
+          refreshToken: other.refreshToken,
+          accessExpiresAt: Date.now() + 3_600_000,
+        });
+      },
+    });
+    expect(code).toBe(1);
+    expect((await h.store.get(h.id))?.refreshToken).toBe(other.refreshToken);
+    expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
+    expect(h.core.grantAlive(other.grant)).toBe(true);
+  });
+});
+
 describe('deviceLabel', () => {
   it('keeps printable text and cuts to 64 characters', () => {
     expect(deviceLabel('host\n\u0007name')).toBe('host name');

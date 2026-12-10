@@ -19,7 +19,7 @@ import { CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import { refreshLockName } from '../sdk/tokenSession.js';
-import type { StoredTokens } from '../sdk/types.js';
+import { fingerprint, type LockHandle, type StoredTokens } from '../sdk/types.js';
 import { openBrowser as defaultOpenBrowser } from '../util/openBrowser.js';
 import type { CommandRegistrar } from './index.js';
 import {
@@ -40,6 +40,8 @@ export interface LoginDeps extends SessionCommandDeps {
   openBrowser?: (url: string) => Promise<boolean>;
   timeoutMs?: number;
   hostname?: () => string;
+  /** Runs after the old state is captured and before anything is written; a test seam. */
+  beforeWrite?: () => Promise<void>;
   /** Writes the profile and the origin's default. Tests inject failures here. */
   updateConfig?: typeof realUpdateConfig;
 }
@@ -206,8 +208,8 @@ export async function runLogin(flags: LoginFlags, io: Io, deps: LoginDeps = {}):
     try {
       me = (await oauth.me(tokens.accessToken)) as Me;
       const id = profileId(apiUrl, me.organization.key);
-      await lockRunner(io, deps)(refreshLockName(id), () =>
-        saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io, outcome }),
+      await lockRunner(io, deps)(refreshLockName(id), (held) =>
+        saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io, outcome, held }),
       );
     } catch (err) {
       if (!outcome.revoked) await revokeQuietly(oauth, stored.refreshToken, warn);
@@ -253,6 +255,7 @@ interface SaveArgs {
   io: Io;
   /** Set once the new grant's revocation has been attempted, so it is not attempted twice. */
   outcome: { revoked: boolean };
+  held: LockHandle;
 }
 
 /**
@@ -263,10 +266,21 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   const warn = warnTo(a.io);
   const commit = a.deps.updateConfig ?? realUpdateConfig;
   let old: Captured | undefined;
+  let wroteTokens = false;
   try {
     const config = readConfig(a.io.env);
     old = await capture(a, config);
-    const kind = await a.store.set(a.id, a.stored);
+    await a.deps.beforeWrite?.();
+    // A writer that stalled and lost the lock must not replace what another process stored.
+    const lockLost = () =>
+      new CliError('Another foxnose process took over; try again.', {
+        exitCode: 1,
+        code: 'lock_lost',
+      });
+    if (!a.held.stillHeld()) throw lockLost();
+    if (!(await a.store.compareAndSet(a.id, fingerprint(old.tokens), a.stored))) throw lockLost();
+    wroteTokens = true;
+    const kind = await storedIn(a.store, a.id, a.stored);
     const profile: Profile = {
       apiUrl: a.apiUrl,
       org: a.me.organization.key,
@@ -286,7 +300,7 @@ async function saveLogin(a: SaveArgs): Promise<void> {
       a.io.env,
     );
   } catch (err) {
-    const restored = await restore(a, old);
+    const restored = await restore(a, old, wroteTokens);
     const revoked = await revokeQuietly(a.oauth, a.stored.refreshToken, warn);
     a.outcome.revoked = true;
     const cause = err instanceof CliError ? err.message : 'the credentials could not be written';
@@ -316,6 +330,20 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   }
 }
 
+/** Which backend now holds `tokens`. */
+async function storedIn(
+  store: CredentialStore,
+  id: string,
+  tokens: StoredTokens,
+): Promise<StoreKind> {
+  try {
+    const inFile = await store.getFrom('file', id);
+    return inFile?.refreshToken === tokens.refreshToken ? 'file' : 'keychain';
+  } catch {
+    return 'keychain';
+  }
+}
+
 /** Reads every backend separately, so a rollback can put each one back exactly. */
 async function capture(a: SaveArgs, config: Config): Promise<Captured> {
   const read = async (kind: StoreKind): Promise<Held> => {
@@ -341,12 +369,17 @@ async function capture(a: SaveArgs, config: Config): Promise<Captured> {
 }
 
 /** Puts the captured backends and config entries back. Returns false if any step failed. */
-async function restore(a: SaveArgs, old: Captured | undefined): Promise<boolean> {
+async function restore(
+  a: SaveArgs,
+  old: Captured | undefined,
+  wroteTokens: boolean,
+): Promise<boolean> {
   if (!old) return true; // nothing was changed before the capture failed
   let ok = true;
   for (const kind of ['keychain', 'file'] as StoreKind[]) {
     const held = old.backends[kind];
-    if (held === 'unknown') continue; // never readable, so never touched
+    // Tokens this login never wrote may belong to someone else by now.
+    if (held === 'unknown' || !wroteTokens) continue; // never readable, so never touched
     try {
       if (held) await a.store.setIn(kind, a.id, held);
       else await a.store.deleteFrom(kind, a.id);
@@ -354,7 +387,7 @@ async function restore(a: SaveArgs, old: Captured | undefined): Promise<boolean>
       ok = false;
     }
   }
-  if (!old.credentialsFileExisted) {
+  if (wroteTokens && !old.credentialsFileExisted) {
     // Deleting the last entry leaves an empty file behind that was not there before.
     const path = join(configDir(a.io.env), 'credentials.json');
     try {

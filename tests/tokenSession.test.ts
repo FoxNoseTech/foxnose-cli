@@ -237,7 +237,7 @@ describe('a refresh whose outcome is unknown', () => {
 
 describe('a holder that stalls and loses the lock', () => {
   /** A store whose nth call of `op` blocks until released; the stalled holder runs no heartbeat. */
-  function stallable(op: 'get' | 'set', nth: number) {
+  function stallable(op: 'get' | 'cas', nth: number) {
     let calls = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -248,11 +248,13 @@ describe('a holder that stalls and loses the lock', () => {
         if (op === 'get' && ++calls === nth) await gate;
         return value;
       },
-      set: async (id: string, v: StoredTokens) => {
-        if (op === 'set' && ++calls === nth) await gate;
-        return store.set(id, v);
-      },
+      set: (id: string, v: StoredTokens) => store.set(id, v),
       delete: (id: string) => store.delete(id),
+      // The process stalls on its way into the write; the comparison happens on resume.
+      compareAndSet: async (...args: Parameters<CredentialStore['compareAndSet']>) => {
+        if (op === 'cas' && ++calls === nth) await gate;
+        return store.compareAndSet(...args);
+      },
     };
     return { wrapped, release };
   }
@@ -295,7 +297,7 @@ describe('a holder that stalls and loses the lock', () => {
 
   it('stalling inside the marker write: the first still never sends the consumed token', async () => {
     const t = await seedExpired();
-    const { wrapped, release } = stallable('set', 1);
+    const { wrapped, release } = stallable('cas', 1);
     const first = mk(wrapped, false)
       .getAccessToken()
       .then(
@@ -314,6 +316,14 @@ describe('a holder that stalls and loses the lock', () => {
     expect(await first).toBe('lock_lost');
     expect(core.refreshCount()).toBe(1);
     expect(core.grantAlive(t.grant)).toBe(true);
+    // The resumed write found a different entry and wrote nothing: what is stored is the pair
+    // the second process rotated to, with no marker.
+    const stored = (await store.get(PROFILE)) as StoredTokens;
+    const rotated = [...core.refreshTokens.entries()].find(
+      ([tok, v]) => v.grant === t.grant && tok !== t.refreshToken,
+    )![0];
+    expect(stored.refreshToken).toBe(rotated);
+    expect(stored.refreshing).toBeUndefined();
   });
 });
 
@@ -324,10 +334,11 @@ describe('a refresh whose result cannot be saved', () => {
     const failing = {
       get: (id: string) => store.get(id),
       delete: (id: string) => store.delete(id),
-      set: async (id: string, v: StoredTokens) => {
+      set: (id: string, v: StoredTokens) => store.set(id, v),
+      compareAndSet: async (...args: Parameters<CredentialStore['compareAndSet']>) => {
         writes += 1;
         if (writes === 2) throw new Error('disk full');
-        return store.set(id, v);
+        return store.compareAndSet(...args);
       },
     };
     const token = await session({ store: failing as never }).getAccessToken();
@@ -337,6 +348,47 @@ describe('a refresh whose result cannot be saved', () => {
     // The next run refuses to send the consumed refresh token again.
     await expect(session().getAccessToken()).rejects.toMatchObject({ code: 'refresh_unknown' });
     expect(core.refreshCount()).toBe(1);
+  });
+});
+
+describe('losing the lock while a refresh is in flight', () => {
+  /** Another process (a fresh login) stores its own credentials while this refresh runs. */
+  async function replacedDuringRefresh(prepare: () => void) {
+    const t = await seedExpired();
+    prepare();
+    core.refreshDelayMs = 300;
+    const other = core.issue();
+    const outcome = session()
+      .getAccessToken()
+      .then(
+        (token) => ({ token }),
+        (e: { code: string }) => ({ code: e.code }),
+      );
+    while (core.refreshCount() === 0) await new Promise((r) => setTimeout(r, 5));
+    await store.set(PROFILE, {
+      accessToken: other.accessToken,
+      refreshToken: other.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    return { t, other, result: await outcome };
+  }
+
+  it('a successful refresh does not overwrite the new credentials, and still serves its token', async () => {
+    const { other, result } = await replacedDuringRefresh(() => {});
+    expect(result).toHaveProperty('token');
+    expect((await store.get(PROFILE))?.refreshToken).toBe(other.refreshToken);
+  });
+
+  it('a rejected refresh does not delete the new credentials', async () => {
+    const { other, result } = await replacedDuringRefresh(() => core.revokedGrants.add('g1'));
+    expect(result).toEqual({ code: 'lock_lost' });
+    expect((await store.get(PROFILE))?.refreshToken).toBe(other.refreshToken);
+  });
+
+  it('a refused refresh does not clear a marker that is no longer there', async () => {
+    const { other, result } = await replacedDuringRefresh(() => (core.mode = 'slow_down'));
+    expect(result).toEqual({ code: 'lock_lost' });
+    expect((await store.get(PROFILE))?.refreshToken).toBe(other.refreshToken);
   });
 });
 

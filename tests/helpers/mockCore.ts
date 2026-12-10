@@ -38,7 +38,7 @@ export class MockCore {
   meExtra: Record<string, unknown> = {};
   revokeStatus = 200;
   issuerOverride?: string;
-  onRevoke?: (token: string) => void;
+  onRevoke?: (token: string) => void | Promise<void>;
   refreshDelayMs = 0;
   codes = new Map<string, { challenge?: string; used: boolean }>();
   /** The grants minted by authorization-code exchanges, newest last. */
@@ -130,7 +130,7 @@ export class MockCore {
     }
     if (path === '/oauth/revoke') {
       this.revokeCalls.push(form.token ?? '');
-      this.onRevoke?.(form.token ?? '');
+      await this.onRevoke?.(form.token ?? '');
       if (this.revokeStatus !== 200) return json(this.revokeStatus, { error: 'server_error' });
       const found = this.refreshTokens.get(form.token ?? '');
       if (found) this.revokedGrants.add(found.grant);

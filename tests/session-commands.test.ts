@@ -283,6 +283,25 @@ describe('foxnose link', () => {
   });
 });
 
+describe('logout racing a new sign-in', () => {
+  it('does not delete credentials stored after it read the entry', async () => {
+    const t = await h.seed();
+    const other = h.core.issue();
+    h.core.onRevoke = async (token) => {
+      if (token !== t.refreshToken) return;
+      await h.store.set(h.id, {
+        accessToken: other.accessToken,
+        refreshToken: other.refreshToken,
+        accessExpiresAt: Date.now() + 3_600_000,
+      });
+    };
+    const { code, io } = await run(['logout']);
+    expect(code).toBe(1);
+    expect(lastError(io).error.code).toBe('lock_lost');
+    expect((await h.store.get(h.id))?.refreshToken).toBe(other.refreshToken);
+  });
+});
+
 describe('foxnose whoami with FOXNOSE_TOKEN', () => {
   it('asks /oauth/me with that bearer token and prints the identity', async () => {
     const t = h.core.issue();

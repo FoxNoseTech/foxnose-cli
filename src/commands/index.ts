@@ -1,6 +1,8 @@
 import type { Command } from 'commander';
 import type { Io } from '../io.js';
 import { apiCommand } from './api.js';
+import { describeCommand } from './describe.js';
+import { exportCommand } from './export.js';
 import { linkCommand } from './link.js';
 import { loginCommand } from './login.js';
 import { logoutCommand } from './logout.js';
@@ -19,4 +21,6 @@ export const registrars: CommandRegistrar[] = [
   linkCommand(),
   resourceCommands(resourceSpecs),
   apiCommand(),
+  exportCommand(),
+  describeCommand(),
 ];

@@ -22,7 +22,8 @@ export function assertSafePath(path: string): void {
   if (!path.startsWith('/') || path.startsWith('//')) {
     throw unsafe('it must start with a single /');
   }
-  if (/[\\#@? \u0000-\u001f\u007f]/.test(path)) {
+  const control = [...path].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f);
+  if (control || /[\\#@? ]/.test(path)) {
     throw unsafe('it holds a backslash, #, @, ?, space or control character (use --query)');
   }
   for (const segment of path.split('/').slice(1)) {

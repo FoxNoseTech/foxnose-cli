@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCommand } from '../../src/commands/api.js';
+import { exportCommand } from '../../src/commands/export.js';
 import { resourceSpecs } from '../../src/commands/resources.js';
 import { resourceCommands } from '../../src/commands/table.js';
 import type { Io } from '../../src/io.js';
@@ -48,7 +49,11 @@ export async function mgmtHarness(): Promise<MgmtHarness> {
       });
       if (opts.io?.stdin) io.stdin = opts.io.stdin;
       const deps = { cwd, lockOptions: { pollMs: 10 } };
-      const commands = [resourceCommands(resourceSpecs, deps), apiCommand(deps)];
+      const commands = [
+        resourceCommands(resourceSpecs, deps),
+        apiCommand(deps),
+        exportCommand(deps),
+      ];
       const code = await main(args, io, { commands });
       return { code, io };
     },

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import type { StoredTokens } from '../sdk/types.js';
 import { readConfig } from '../config/store.js';
+import { CliError } from '../output/errors.js';
 import { readJsonFile, updateJsonFile } from '../config/files.js';
 import { configDir } from '../config/paths.js';
 
@@ -49,20 +50,47 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
     return keyringPromise;
   };
 
+  /** Thrown by the keychain wrapper when the native module cannot be loaded at all. */
+  class KeychainModuleMissing extends Error {}
+
   const entry = async (id: string): Promise<KeyringEntry> => {
     const keyring = await loadKeyring();
-    if (!keyring) throw new Error('keychain module unavailable');
+    if (!keyring) throw new KeychainModuleMissing('keychain module unavailable');
     return new keyring.Entry(SERVICE, id);
   };
 
+  const unreadable = () =>
+    new CliError(
+      'The OS keychain could not be read; your sign-in is stored there. Try again, or run foxnose login --insecure-storage.',
+      { exitCode: 1, code: 'keychain_unavailable' },
+    );
+
   const keychain = {
+    /** Throws when the keychain cannot be read, or holds something that is not a login. */
     async get(id: string): Promise<StoredTokens | null> {
+      const raw = (await entry(id)).getPassword();
+      if (!raw) return null;
+      let parsed: unknown;
       try {
-        const raw = (await entry(id)).getPassword();
-        return raw ? (JSON.parse(raw) as StoredTokens) : null;
+        parsed = JSON.parse(raw);
       } catch {
-        return null;
+        parsed = undefined;
       }
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        typeof (parsed as StoredTokens).accessToken !== 'string' ||
+        typeof (parsed as StoredTokens).refreshToken !== 'string'
+      ) {
+        throw new CliError(
+          'The sign-in stored in the OS keychain is unreadable. Run foxnose login.',
+          {
+            exitCode: 1,
+            code: 'keychain_unreadable',
+          },
+        );
+      }
+      return parsed as StoredTokens;
     },
     async set(id: string, tokens: StoredTokens): Promise<void> {
       (await entry(id)).setPassword(JSON.stringify(tokens));
@@ -96,40 +124,112 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
     },
   };
 
+  const recordedStore = (id: string): StoreKind | undefined => {
+    try {
+      return readConfig(env).profiles[id]?.storage;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** Where `get` looks first: the recorded store, else the keychain unless --insecure-storage. */
+  const lookupOrder = (id: string): StoreKind[] => {
+    const first: StoreKind = recordedStore(id) ?? (opts.insecureStorage ? 'file' : 'keychain');
+    return first === 'file' ? ['file', 'keychain'] : ['keychain', 'file'];
+  };
+
+  type Presence = 'present' | 'absent' | 'unknown';
+
+  const keychainPresence = async (id: string): Promise<Presence> => {
+    try {
+      return (await keychain.get(id)) ? 'present' : 'absent';
+    } catch (err) {
+      return err instanceof KeychainModuleMissing ? 'absent' : 'unknown';
+    }
+  };
+
+  const filePresence = async (id: string): Promise<boolean> => {
+    try {
+      return (await file.get(id)) !== null;
+    } catch {
+      return false; // an unreadable file is dealt with by the write that follows
+    }
+  };
+
   return {
     async get(id) {
-      let recorded: StoreKind | undefined;
-      try {
-        recorded = readConfig(env).profiles[id]?.storage;
-      } catch {
-        recorded = undefined;
+      const recorded = recordedStore(id);
+      let keychainError: unknown;
+      for (const kind of lookupOrder(id)) {
+        if (kind === 'file') {
+          const found = await file.get(id);
+          if (found) return found;
+          continue;
+        }
+        try {
+          const found = await keychain.get(id);
+          if (found) return found;
+        } catch (err) {
+          if (err instanceof CliError) throw err; // an unreadable entry is not a missing one
+          keychainError = err;
+        }
       }
-      const first: StoreKind = recorded ?? (opts.insecureStorage ? 'file' : 'keychain');
-      const order: StoreKind[] = first === 'file' ? ['file', 'keychain'] : ['keychain', 'file'];
-      for (const kind of order) {
-        const found = await (kind === 'file' ? file : keychain).get(id);
-        if (found) return found;
+      // The keychain could not be read and the file has nothing: the login may be there.
+      if (
+        keychainError !== undefined &&
+        !(keychainError instanceof KeychainModuleMissing && recorded !== 'keychain')
+      ) {
+        throw unreadable();
       }
       return null;
     },
 
+    /**
+     * An existing entry is rewritten where it lives, and a failed write is an error: moving it
+     * would leave the old, unmarked copy behind for a later read to find. Only a login with no
+     * entry anywhere may fall back to the file.
+     */
     async set(id, tokens) {
-      if (!opts.insecureStorage) {
+      const [firstKind] = lookupOrder(id);
+      const inFile = await filePresence(id);
+      const inKeychain = await keychainPresence(id);
+
+      if (opts.insecureStorage) {
+        // An explicit choice of the file: move the entry, and make sure no copy stays behind.
+        await file.set(id, tokens);
+        if (inKeychain === 'present') {
+          try {
+            (await entry(id)).deletePassword();
+          } catch {
+            throw unreadable();
+          }
+        }
+        return 'file';
+      }
+
+      if (inKeychain === 'present' && !(inFile && firstKind === 'file')) {
         try {
           await keychain.set(id, tokens);
-          try {
-            await file.delete(id); // no stale copy of an older login
-          } catch {
-            /* the new login is stored; an unreadable old file is reported on the next file write */
-          }
-          return 'keychain';
         } catch {
-          if (!warned) {
-            warned = true;
-            opts.warn(
-              `OS keychain unavailable; credentials stored in ${filePath()}, readable only by you`,
-            );
-          }
+          throw unreadable();
+        }
+        return 'keychain';
+      }
+      if (inFile) {
+        await file.set(id, tokens);
+        return 'file';
+      }
+      if (inKeychain === 'unknown' && recordedStore(id) === 'keychain') throw unreadable();
+
+      try {
+        await keychain.set(id, tokens);
+        return 'keychain';
+      } catch {
+        if (!warned) {
+          warned = true;
+          opts.warn(
+            `OS keychain unavailable; credentials stored in ${filePath()}, readable only by you`,
+          );
         }
       }
       await file.set(id, tokens);

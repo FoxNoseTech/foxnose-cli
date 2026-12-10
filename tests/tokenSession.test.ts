@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
@@ -12,6 +12,7 @@ import { installFetchGuard } from '../src/net/fetchGuard.js';
 import { RefreshOutcomeUnknown } from '../src/sdk/oauthClient.js';
 import { TokenSession, sha256Hex, withAuthRetry } from '../src/sdk/tokenSession.js';
 import { withLock } from '../src/util/lock.js';
+import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { MockCore } from './helpers/mockCore.js';
 
 let core: MockCore;
@@ -230,6 +231,56 @@ describe('a refresh whose outcome is unknown', () => {
     expect(refreshes).toBe(1);
     release();
     await vi.advanceTimersByTimeAsync(1000);
+  });
+});
+
+describe('a keychain that fails mid-session', () => {
+  async function keychainLogin() {
+    const kc = fakeKeyring();
+    const kcStore = openStore({ keyring: kc.keyring, warn: () => {}, env });
+    const t = core.issue();
+    await kcStore.set(PROFILE, {
+      accessToken: t.accessToken,
+      refreshToken: t.refreshToken,
+      accessExpiresAt: Date.now() - 1000,
+    });
+    return { kc, kcStore, t };
+  }
+
+  it('a failing marker write stops the refresh before any request, and recovery refreshes once', async () => {
+    const { kc, kcStore, t } = await keychainLogin();
+    kc.controls.failSet = true;
+    await expect(session({ store: kcStore }).getAccessToken()).rejects.toMatchObject({
+      code: 'keychain_unavailable',
+    });
+    expect(core.refreshCount()).toBe(0);
+    expect(existsSync(join(dir, 'credentials.json'))).toBe(false);
+    kc.controls.failSet = false;
+    const token = await session({ store: kcStore }).getAccessToken();
+    expect(token).not.toBe(t.accessToken);
+    expect(core.refreshCount()).toBe(1);
+    expect(core.grantAlive(t.grant)).toBe(true);
+  });
+
+  it('after a dropped response, a keychain outage and recovery never lead to a second refresh', async () => {
+    const { kc, kcStore, t } = await keychainLogin();
+    core.mode = 'drop';
+    await expect(session({ store: kcStore }).getAccessToken()).rejects.toMatchObject({
+      code: 'refresh_unknown',
+    });
+    core.mode = 'ok';
+    kc.controls.failSet = true;
+    kc.controls.failGet = true;
+    await expect(session({ store: kcStore }).getAccessToken()).rejects.toBeDefined();
+    kc.controls.failSet = false;
+    kc.controls.failGet = false;
+    await expect(session({ store: kcStore }).getAccessToken()).rejects.toMatchObject({
+      exitCode: 3,
+      code: 'refresh_unknown',
+    });
+    expect(core.refreshCount()).toBe(1);
+    expect(core.grantAlive(t.grant)).toBe(true);
+    expect(existsSync(join(dir, 'credentials.json'))).toBe(false);
   });
 });
 

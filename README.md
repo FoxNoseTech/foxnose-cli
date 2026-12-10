@@ -77,6 +77,8 @@ foxnose skill install --target cursor   # .cursor/rules/foxnose.mdc (Cursor)
 
 Files go under the current directory, or under `--dir <path>`. A reinstall into `AGENTS.md` replaces only the block between `<!-- foxnose:skill:start -->` and `<!-- foxnose:skill:end -->`. `--print` writes the instructions to stdout and creates no file.
 
+The directory you name is used as you name it, links in its path included. Below it, the install follows no symbolic link: a linked directory or file there is refused, and AGENTS.md with unmatched foxnose markers is left untouched with exit code 1.
+
 ## License
 
 Apache-2.0

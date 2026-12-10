@@ -140,6 +140,13 @@ describe('foxnose skill install', () => {
     }
     expect(readFileSync(join(real, 'AGENTS.md'), 'utf8')).toContain(START);
     expect(readFileSync(join(real, 'project', 'AGENTS.md'), 'utf8')).toContain(START);
+
+    const io = testIo();
+    const named = join(dir, 'link');
+    expect(
+      await main(['skill', 'install', '--target', 'codex', '--dir', named, '--json'], io),
+    ).toBe(0);
+    expect(JSON.parse(io.out())).toEqual({ target: 'codex', path: join(named, 'AGENTS.md') });
   });
 
   it('refuses a symlinked directory on the way to the file', async () => {

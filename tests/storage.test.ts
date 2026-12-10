@@ -1,0 +1,297 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fakeKeyring } from './helpers/fakeKeyring.js';
+import { openStore, type KeyringLike, type StoredTokens } from '../src/auth/storage.js';
+import { profileId, updateConfig } from '../src/config/store.js';
+
+let dir: string;
+let env: Record<string, string>;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'fx-store-'));
+  env = { FOXNOSE_CONFIG_DIR: dir };
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const tokens = (n: string): StoredTokens => ({
+  accessToken: `fxm_${n}`,
+  refreshToken: `fxmr_${n}`,
+  accessExpiresAt: 1_000,
+});
+const credsPath = () => join(dir, 'credentials.json');
+
+const throwingKeyring: KeyringLike = {
+  Entry: class {
+    setPassword(): void {
+      throw new Error('no secret service');
+    }
+    getPassword(): string | null {
+      throw new Error('no secret service');
+    }
+    deletePassword(): boolean {
+      throw new Error('no secret service');
+    }
+  },
+};
+
+describe('credential store', () => {
+  it('round-trips in the keychain under the foxnose-cli service', async () => {
+    const { keyring, data } = fakeKeyring();
+    const warns: string[] = [];
+    const store = openStore({ keyring, warn: (m) => warns.push(m), env });
+    expect(
+      await store.set('p|o', {
+        ...tokens('a'),
+        refreshing: { startedAt: 5, refreshTokenHash: 'h' },
+      }),
+    ).toBe('keychain');
+    expect(await store.get('p|o')).toEqual({
+      ...tokens('a'),
+      refreshing: { startedAt: 5, refreshTokenHash: 'h' },
+    });
+    expect([...data.keys()]).toEqual(['foxnose-cli/p|o']);
+    expect(existsSync(credsPath())).toBe(false);
+    expect(warns).toEqual([]);
+  });
+
+  it('falls back to the file with exactly one warning and reads it back', async () => {
+    const warns: string[] = [];
+    const store = openStore({ keyring: throwingKeyring, warn: (m) => warns.push(m), env });
+    expect(await store.set('a', tokens('1'))).toBe('file');
+    expect(await store.set('b', tokens('2'))).toBe('file');
+    expect(warns).toHaveLength(1);
+    expect(warns[0]).toBe(
+      `OS keychain unavailable; credentials stored in ${credsPath()}, readable only by you`,
+    );
+    expect(await store.get('a')).toEqual(tokens('1'));
+    expect(await store.get('b')).toEqual(tokens('2'));
+    if (process.platform !== 'win32') expect(statSync(credsPath()).mode & 0o777).toBe(0o600);
+  });
+
+  it('falls back when the keychain module is missing (null)', async () => {
+    const warns: string[] = [];
+    const store = openStore({ keyring: null, warn: (m) => warns.push(m), env });
+    expect(await store.set('a', tokens('1'))).toBe('file');
+    expect(warns).toHaveLength(1);
+  });
+
+  it('uses the file without a warning for --insecure-storage', async () => {
+    const { keyring, calls } = fakeKeyring();
+    const warns: string[] = [];
+    const store = openStore({ keyring, insecureStorage: true, warn: (m) => warns.push(m), env });
+    expect(await store.set('a', tokens('1'))).toBe('file');
+    expect(warns).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(JSON.parse(readFileSync(credsPath(), 'utf8')).a.accessToken).toBe('fxm_1');
+  });
+
+  it('checks the store recorded in the profile first, then the other', async () => {
+    const { keyring, data } = fakeKeyring();
+    const warn = () => {};
+    const id = profileId('https://x.test', 'o');
+    // The same id with different content in each store.
+    data.set(`foxnose-cli/${id}`, JSON.stringify(tokens('k2')));
+    writeFileSync(credsPath(), JSON.stringify({ [id]: tokens('f2') }));
+    const other = openStore({ keyring, warn, env });
+    const profile = {
+      apiUrl: 'https://x.test',
+      org: 'o',
+      orgName: 'O',
+      user: 'u',
+      level: 'org',
+      scope: 's',
+      expiresAt: 'x',
+    };
+    await updateConfig((c) => ({ ...c, profiles: { [id]: { ...profile, storage: 'file' } } }), env);
+    expect((await other.get(id))?.accessToken).toBe('fxm_f2');
+    await updateConfig(
+      (c) => ({ ...c, profiles: { [id]: { ...profile, storage: 'keychain' } } }),
+      env,
+    );
+    expect((await other.get(id))?.accessToken).toBe('fxm_k2');
+  });
+
+  it('delete clears both stores', async () => {
+    const { keyring, data } = fakeKeyring();
+    const warn = () => {};
+    await openStore({ keyring, warn, env }).set('a', tokens('k'));
+    await openStore({ keyring, insecureStorage: true, warn, env }).set('a', tokens('f'));
+    const store = openStore({ keyring, warn, env });
+    await store.delete('a');
+    expect(data.size).toBe(0);
+    expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({});
+    expect(await store.get('a')).toBeNull();
+  });
+
+  it('writes an existing entry only where it lives: a file entry stays in the file', async () => {
+    const { keyring, data } = fakeKeyring();
+    const warn = () => {};
+    await openStore({ keyring, insecureStorage: true, warn, env }).set('a', tokens('old'));
+    expect(await openStore({ keyring, warn, env }).set('a', tokens('new'))).toBe('file');
+    expect(JSON.parse(readFileSync(credsPath(), 'utf8')).a.accessToken).toBe('fxm_new');
+    expect(data.size).toBe(0);
+  });
+
+  it('an existing keychain entry is never moved to the file when the keychain write fails', async () => {
+    const { keyring, data, controls } = fakeKeyring();
+    const warns: string[] = [];
+    const store = openStore({ keyring, warn: (m) => warns.push(m), env });
+    await store.set('a', tokens('1'));
+    controls.failSet = true;
+    await expect(store.set('a', tokens('2'))).rejects.toMatchObject({
+      exitCode: 1,
+      code: 'keychain_unavailable',
+    });
+    expect(existsSync(credsPath())).toBe(false);
+    expect(warns).toEqual([]);
+    controls.failSet = false;
+    expect(JSON.parse(data.get('foxnose-cli/a') as string).accessToken).toBe('fxm_1');
+    expect(await store.set('a', tokens('3'))).toBe('keychain');
+  });
+
+  it('a fresh login falls back to the file even when the keychain refuses writes', async () => {
+    const { keyring, controls } = fakeKeyring();
+    controls.failSet = true;
+    const store = openStore({ keyring, warn: () => {}, env });
+    expect(await store.set('fresh', tokens('1'))).toBe('file');
+  });
+
+  it('--insecure-storage migrates an existing keychain entry to the file and removes it', async () => {
+    const { keyring, data } = fakeKeyring();
+    const warn = () => {};
+    await openStore({ keyring, warn, env }).set('a', tokens('k'));
+    expect(
+      await openStore({ keyring, insecureStorage: true, warn, env }).set('a', tokens('f')),
+    ).toBe('file');
+    expect(data.size).toBe(0);
+    expect(JSON.parse(readFileSync(credsPath(), 'utf8')).a.accessToken).toBe('fxm_f');
+  });
+
+  describe('reading', () => {
+    const KEYCHAIN_MSG =
+      'The OS keychain could not be read; your sign-in is stored there. Try again, or run foxnose login --insecure-storage.';
+
+    const record = (id: string) =>
+      updateConfig(
+        (c) => ({
+          ...c,
+          profiles: {
+            [id]: {
+              apiUrl: 'https://x.test',
+              org: 'o',
+              orgName: 'O',
+              user: 'u',
+              level: 'org',
+              scope: 's',
+              expiresAt: 'x',
+              storage: 'keychain',
+            },
+          },
+        }),
+        env,
+      );
+
+    it('a keychain read error for a profile not recorded as keychain reads as null', async () => {
+      const { keyring, controls } = fakeKeyring();
+      controls.failGet = true;
+      expect(await openStore({ keyring, warn: () => {}, env }).get('unrecorded')).toBeNull();
+    });
+
+    it('a keychain read error for a keychain profile is not "not logged in"', async () => {
+      const { keyring, controls } = fakeKeyring();
+      const store = openStore({ keyring, warn: () => {}, env });
+      const id = profileId('https://x.test', 'o');
+      await store.set(id, tokens('1'));
+      await record(id);
+      const a = id;
+      controls.failGet = true;
+      await expect(store.get(a)).rejects.toMatchObject({
+        exitCode: 1,
+        code: 'keychain_unavailable',
+        message: KEYCHAIN_MSG,
+      });
+      controls.failGet = false;
+      expect((await store.get(a))?.accessToken).toBe('fxm_1');
+    });
+
+    it('a file entry is still found when the keychain cannot be read', async () => {
+      const { keyring, controls } = fakeKeyring();
+      await openStore({ keyring, insecureStorage: true, warn: () => {}, env }).set(
+        'a',
+        tokens('f'),
+      );
+      controls.failGet = true;
+      expect((await openStore({ keyring, warn: () => {}, env }).get('a'))?.accessToken).toBe(
+        'fxm_f',
+      );
+    });
+
+    it('a missing keychain module reads as null for a profile never recorded in the keychain', async () => {
+      const store = openStore({ keyring: null, warn: () => {}, env });
+      expect(await store.get('never')).toBeNull();
+    });
+
+    it('a missing keychain module is an error for a profile recorded as keychain', async () => {
+      const id = profileId('https://x.test', 'o');
+      await updateConfig(
+        (c) => ({
+          ...c,
+          profiles: {
+            [id]: {
+              apiUrl: 'https://x.test',
+              org: 'o',
+              orgName: 'O',
+              user: 'u',
+              level: 'org',
+              scope: 's',
+              expiresAt: 'x',
+              storage: 'keychain',
+            },
+          },
+        }),
+        env,
+      );
+      await expect(openStore({ keyring: null, warn: () => {}, env }).get(id)).rejects.toMatchObject(
+        {
+          code: 'keychain_unavailable',
+        },
+      );
+    });
+
+    it('with the keychain module missing, a keychain profile is never written to the file', async () => {
+      const id = profileId('https://x.test', 'o');
+      await record(id);
+      const store = openStore({ keyring: null, warn: () => {}, env });
+      await expect(store.set(id, tokens('1'))).rejects.toMatchObject({
+        code: 'keychain_unavailable',
+      });
+      const insecure = openStore({ keyring: null, insecureStorage: true, warn: () => {}, env });
+      await expect(insecure.set(id, tokens('1'))).rejects.toMatchObject({
+        code: 'keychain_unavailable',
+      });
+      expect(existsSync(credsPath())).toBe(false);
+    });
+
+    it('an unparseable keychain entry is an error, not null', async () => {
+      const { keyring, data } = fakeKeyring();
+      data.set('foxnose-cli/a', '{not json');
+      await expect(openStore({ keyring, warn: () => {}, env }).get('a')).rejects.toMatchObject({
+        exitCode: 1,
+      });
+    });
+  });
+
+  it('keeps both profiles written concurrently through two stores on the file backend', async () => {
+    const s1 = openStore({ keyring: null, insecureStorage: true, warn: () => {}, env });
+    const s2 = openStore({ keyring: null, insecureStorage: true, warn: () => {}, env });
+    await Promise.all([
+      s1.set('one', tokens('1')),
+      s2.set('two', tokens('2')),
+      s1.set('three', tokens('3')),
+    ]);
+    expect(await s1.get('one')).toEqual(tokens('1'));
+    expect(await s2.get('two')).toEqual(tokens('2'));
+    expect(await s2.get('three')).toEqual(tokens('3'));
+  });
+});

@@ -5,7 +5,13 @@ import { realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
-import { openStore, type KeyringLike, type StoredTokens } from '../src/auth/storage.js';
+import {
+  openStore,
+  removeFileIfEmpty,
+  type KeyringLike,
+  type StoredTokens,
+} from '../src/auth/storage.js';
+import { withLock } from '../src/util/lock.js';
 import { fingerprint } from '../src/sdk/types.js';
 import { profileId, updateConfig } from '../src/config/store.js';
 
@@ -220,6 +226,43 @@ describe('credential store', () => {
         ),
       ).rejects.toMatchObject({ exitCode: 1 });
       expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({ other: tokens('o') });
+    });
+  });
+
+  describe('removeFileIfEmpty', () => {
+    it('waits for the file lock, and keeps an entry written while it waited', async () => {
+      const saved = process.env.FOXNOSE_CONFIG_DIR;
+      process.env.FOXNOSE_CONFIG_DIR = dir;
+      try {
+        writeFileSync(credsPath(), '{}\n');
+        let removal: Promise<void> | undefined;
+        await withLock('credentials.json', async () => {
+          removal = removeFileIfEmpty(credsPath());
+          // Without the lock the removal would already be done by now.
+          await new Promise((r) => setTimeout(r, 200));
+          expect(existsSync(credsPath())).toBe(true);
+          // Another process's write lands inside the window between check and removal.
+          writeFileSync(credsPath(), JSON.stringify({ other: tokens('o') }));
+        });
+        await removal;
+        expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({ other: tokens('o') });
+      } finally {
+        if (saved === undefined) delete process.env.FOXNOSE_CONFIG_DIR;
+        else process.env.FOXNOSE_CONFIG_DIR = saved;
+      }
+    });
+
+    it('removes an empty file', async () => {
+      const saved = process.env.FOXNOSE_CONFIG_DIR;
+      process.env.FOXNOSE_CONFIG_DIR = dir;
+      try {
+        writeFileSync(credsPath(), '{}\n');
+        await removeFileIfEmpty(credsPath());
+        expect(existsSync(credsPath())).toBe(false);
+      } finally {
+        if (saved === undefined) delete process.env.FOXNOSE_CONFIG_DIR;
+        else process.env.FOXNOSE_CONFIG_DIR = saved;
+      }
     });
   });
 

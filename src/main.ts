@@ -36,8 +36,10 @@ export function buildProgram(io: Io, options: MainOptions = {}): Command {
   program
     .name('foxnose')
     .description('FoxNose command-line interface')
-    .version(pkg.version, '--version', 'print the version')
     .option('--json', 'print one JSON document instead of a table')
+    // `--version` is handled in main(), not registered here: a registered program option would
+    // swallow the `--version <key>` flag that some commands take after their name.
+    .addHelpText('after', '\n  --version  print the version')
     .exitOverride()
     .configureOutput({
       writeOut: (str) => io.stdout.write(str),
@@ -56,6 +58,10 @@ export async function main(
   options: MainOptions = {},
 ): Promise<number> {
   try {
+    if (argv.find((arg) => arg !== '--json') === '--version') {
+      io.stdout.write(`${pkg.version}\n`);
+      return EXIT.ok;
+    }
     await buildProgram(io, options).parseAsync(argv, { from: 'user' });
     return EXIT.ok;
   } catch (err) {

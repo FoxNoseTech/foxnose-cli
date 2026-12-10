@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { join } from 'node:path';
 import { fingerprint, matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
 import { withLock } from '../util/lock.js';
@@ -8,6 +8,27 @@ import { readConfig } from '../config/store.js';
 import { CliError } from '../output/errors.js';
 import { readJsonFile, updateJsonFile } from '../config/files.js';
 import { configDir } from '../config/paths.js';
+
+/**
+ * Removes a credentials file only when nothing is in it: another login's entry stays. The
+ * check and the removal happen under the lock that every write to the file takes, so an entry
+ * added in between cannot be lost.
+ */
+export async function removeFileIfEmpty(path: string): Promise<void> {
+  await withLock(
+    basename(path),
+    async () => {
+      try {
+        if (Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
+          rmSync(path, { force: true });
+        }
+      } catch {
+        // Unreadable or already gone: leave it alone.
+      }
+    },
+    { dir: dirname(path) },
+  );
+}
 
 export type StoreKind = 'keychain' | 'file';
 
@@ -277,7 +298,7 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
             try {
               if (priorFile) await file.set(id, priorFile);
               else await file.delete(id);
-              if (!fileExisted) rmSync(filePath(), { force: true });
+              if (!fileExisted) await removeFileIfEmpty(filePath());
             } catch {
               throw new PartialWriteError(unreadable().message, {
                 written: true,

@@ -1,0 +1,165 @@
+apis:
+  public:
+    collections:
+      - allowed_methods:
+          - GET
+          - POST
+        collection: blog
+        description_get_many: Many
+        description_get_one: One
+        description_schema: Schema
+        description_search: ""
+      - allowed_methods:
+          - GET
+        collection: blog.posts
+        description_get_many: Many
+        description_get_one: One
+        description_schema: Schema
+        description_search: Search
+    cors_origins:
+      - https://a.example
+      - https://b.example
+    description: The public API
+    is_auth_required: false
+    mcp_enabled: true
+    name: Public
+    prefix: public
+    router_introspection_enabled: false
+    trust_delivery: strict
+    version: v1
+collections:
+  blog:
+    fields:
+      headline:
+        description: null
+        json_schema: null
+        localizable: false
+        meta: {}
+        multiple: false
+        name: headline
+        nullable: false
+        private: false
+        required: false
+        searchable: false
+        type: string
+        vectorizable: false
+    mode: collection
+    name: Blog
+    strict_reference: false
+  blog.posts:
+    fields:
+      body:
+        description: null
+        json_schema:
+          properties:
+            blocks:
+              type: array
+          required:
+            - blocks
+          type: object
+        localizable: false
+        meta: {}
+        multiple: false
+        name: body
+        nullable: false
+        private: false
+        required: false
+        searchable: false
+        type: json
+        vectorizable: false
+      meta:
+        description: null
+        json_schema: null
+        localizable: false
+        meta:
+          collapsed: true
+          order:
+            - title
+        multiple: false
+        name: meta
+        nullable: false
+        private: false
+        required: false
+        searchable: false
+        type: object
+        vectorizable: false
+      meta.title:
+        description: null
+        json_schema: null
+        localizable: false
+        meta:
+          max_length: 120
+        multiple: false
+        name: title
+        nullable: false
+        private: false
+        required: true
+        searchable: false
+        type: string
+        vectorizable: false
+      seo:
+        description: null
+        json_schema: null
+        localizable: false
+        meta:
+          auto_update: false
+          component: seo
+          component_version: seo-v1
+        multiple: false
+        name: seo
+        nullable: false
+        private: false
+        required: false
+        searchable: false
+        type: nested
+        vectorizable: false
+    mode: collection
+    name: Posts
+    strict_reference: true
+  drafts:
+    fields: {}
+    name: Drafts
+    published: false
+    strict_reference: false
+components:
+  seo:
+    description: Search fields
+    fields:
+      title:
+        description: null
+        json_schema: null
+        localizable: false
+        meta: {}
+        multiple: false
+        name: title
+        nullable: false
+        private: false
+        required: true
+        searchable: false
+        type: string
+        vectorizable: false
+    name: SEO
+  unused:
+    fields:
+      note:
+        description: null
+        json_schema: null
+        localizable: false
+        meta: {}
+        multiple: false
+        name: note
+        nullable: false
+        private: false
+        required: false
+        searchable: false
+        type: text
+        vectorizable: false
+    name: Unused
+locales:
+  - code: de
+    is_default: false
+    name: German
+  - code: en
+    is_default: true
+    name: English
+version: 1

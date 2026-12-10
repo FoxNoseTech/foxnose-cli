@@ -946,6 +946,41 @@ describe('--insecure-storage over a keychain profile whose old entry cannot be r
   });
 });
 
+describe('--insecure-storage with different entries in both backends and no profile', () => {
+  it('compares against the entry the write replaces, so the login succeeds', async () => {
+    const fake = fakeKeyring();
+    const kcStore = openStore({ keyring: fake.keyring, warn: () => {}, env: h.env });
+    const inKeychain = h.core.issue();
+    await kcStore.set(h.id, {
+      accessToken: inKeychain.accessToken,
+      refreshToken: inKeychain.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    const inFile = h.core.issue();
+    await h.store.setIn('file', h.id, {
+      accessToken: inFile.accessToken,
+      refreshToken: inFile.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    expect(readConfig(h.env).profiles[h.id]).toBeUndefined();
+
+    const { code } = await login(
+      async (u) => void (await approve(u)),
+      ['--insecure-storage'],
+      { keyring: fake.keyring },
+      {},
+      false,
+    );
+    expect(code).toBe(0);
+    const fresh = h.core.exchanged[0]!;
+    expect((await h.store.getFrom('file', h.id))?.refreshToken).toBe(fresh.refreshToken);
+    expect(fake.data.size).toBe(0);
+    expect(readConfig(h.env).profiles[h.id]?.storage).toBe('file');
+    // The entry the write replaced is the one that is retired.
+    expect(h.core.revokeCalls).toContain(inFile.refreshToken);
+  });
+});
+
 describe('deviceLabel', () => {
   it('keeps printable text and cuts to 64 characters', () => {
     expect(deviceLabel('host\n\u0007name')).toBe('host name');

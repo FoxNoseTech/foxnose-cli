@@ -60,11 +60,20 @@ export interface WriteResultOptions {
   json: boolean;
   columns?: string[];
   stdout?: OutStream;
+  /**
+   * False prints the value as it is. Only a create command's own result may use it, because
+   * the person asked for the one-time secret it returns.
+   */
+  redact?: boolean;
 }
 
 /** Structured redaction runs before serialisation, textual redaction after it. */
 export function writeResult(value: unknown, opts: WriteResultOptions): void {
   const out = opts.stdout ?? defaultStdout;
+  if (opts.redact === false) {
+    out.write(`${opts.json ? JSON.stringify(value) : renderHuman(value, opts.columns ?? [])}\n`);
+    return;
+  }
   const redacted = redactValue(value);
   const text = opts.json
     ? JSON.stringify(redacted)

@@ -5,7 +5,13 @@ import { realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
-import { openStore, type KeyringLike, type StoredTokens } from '../src/auth/storage.js';
+import {
+  openStore,
+  removeFileIfEmpty,
+  type KeyringLike,
+  type StoredTokens,
+} from '../src/auth/storage.js';
+import { withLock } from '../src/util/lock.js';
 import { fingerprint } from '../src/sdk/types.js';
 import { profileId, updateConfig } from '../src/config/store.js';
 
@@ -172,6 +178,85 @@ describe('credential store', () => {
     ).toBe('file');
     expect(data.size).toBe(0);
     expect(JSON.parse(readFileSync(credsPath(), 'utf8')).a.accessToken).toBe('fxm_f');
+  });
+
+  describe('undoing a migration to the file', () => {
+    /** A keychain whose entry cannot be removed; `onDelete` runs just before it fails. */
+    const stuckKeyring = (onDelete: () => void) => {
+      const fake = fakeKeyring();
+      const Entry = fake.keyring.Entry;
+      return {
+        fake,
+        stuck: {
+          Entry: class extends Entry {
+            deletePassword(): boolean {
+              onDelete();
+              throw new Error('locked');
+            }
+          },
+        } as KeyringLike,
+      };
+    };
+
+    it('removes a credentials file it created, when nothing else is in it', async () => {
+      const { fake, stuck } = stuckKeyring(() => {});
+      await openStore({ keyring: fake.keyring, warn: () => {}, env }).set('a', tokens('k'));
+      await expect(
+        openStore({ keyring: stuck, insecureStorage: true, warn: () => {}, env }).set(
+          'a',
+          tokens('f'),
+        ),
+      ).rejects.toMatchObject({ exitCode: 1 });
+      expect(existsSync(credsPath())).toBe(false);
+    });
+
+    it('keeps an entry another process wrote meanwhile, and removes only its own', async () => {
+      const { fake, stuck } = stuckKeyring(() => {
+        writeFileSync(
+          credsPath(),
+          JSON.stringify({ ...JSON.parse(readFileSync(credsPath(), 'utf8')), other: tokens('o') }),
+        );
+      });
+      await openStore({ keyring: fake.keyring, warn: () => {}, env }).set('a', tokens('k'));
+      expect(existsSync(credsPath())).toBe(false);
+      await expect(
+        openStore({ keyring: stuck, insecureStorage: true, warn: () => {}, env }).set(
+          'a',
+          tokens('f'),
+        ),
+      ).rejects.toMatchObject({ exitCode: 1 });
+      expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({ other: tokens('o') });
+    });
+  });
+
+  describe('removeFileIfEmpty', () => {
+    // FOXNOSE_CONFIG_DIR is left unset in process.env: the lock must follow the file's own
+    // directory, the one every write to it locks.
+    it('waits for the file lock, and keeps an entry written while it waited', async () => {
+      expect(process.env.FOXNOSE_CONFIG_DIR).not.toBe(dir);
+      writeFileSync(credsPath(), '{}\n');
+      let removal: Promise<void> | undefined;
+      await withLock(
+        'credentials.json',
+        async () => {
+          removal = removeFileIfEmpty(credsPath());
+          // Without the lock the removal would already be done by now.
+          await new Promise((r) => setTimeout(r, 200));
+          expect(existsSync(credsPath())).toBe(true);
+          // Another process's write lands inside the window between check and removal.
+          writeFileSync(credsPath(), JSON.stringify({ other: tokens('o') }));
+        },
+        { dir },
+      );
+      await removal;
+      expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({ other: tokens('o') });
+    });
+
+    it('removes an empty file', async () => {
+      writeFileSync(credsPath(), '{}\n');
+      await removeFileIfEmpty(credsPath());
+      expect(existsSync(credsPath())).toBe(false);
+    });
   });
 
   describe('reading', () => {

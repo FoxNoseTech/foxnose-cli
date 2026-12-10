@@ -27,6 +27,7 @@ import { refreshLockName } from '../sdk/tokenSession.js';
 import { fingerprint, matchesEntry, type LockHandle, type StoredTokens } from '../sdk/types.js';
 import { openBrowser as defaultOpenBrowser } from '../util/openBrowser.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import {
   lockRunner,
   oauthClient,
@@ -373,11 +374,19 @@ async function capture(a: SaveArgs, config: Config): Promise<Captured> {
   const profile = config.profiles[a.id];
   const order: StoreKind[] =
     profile?.storage === 'file' ? ['file', 'keychain'] : ['keychain', 'file'];
-  const found = order
+  const fallback = order
     .map((kind) => backends[kind])
     .find((v): v is StoredTokens => v !== null && v !== 'unknown');
+  // The write compares against what the store's own lookup returns, which can order the
+  // backends differently (the file comes first under --insecure-storage): ask it the same way.
+  let found: StoredTokens | null;
+  try {
+    found = await a.store.get(a.id);
+  } catch {
+    found = fallback ?? null;
+  }
   return {
-    tokens: found ?? null,
+    tokens: found,
     backends,
     credentialsFileExisted: existsSync(join(configDir(a.io.env), 'credentials.json')),
     ...entriesOf(config, a.id, a.apiUrl),
@@ -465,8 +474,11 @@ const fingerprintOf = (held: Held) => JSON.stringify(fingerprint(held === 'unkno
 
 export function loginCommand(deps: LoginDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('login')
+    declareMeta(program.command('login'), {
+      writes: true,
+      destructive: false,
+      notes: 'Stores the sign-in; a sign-in it replaces is revoked.',
+    })
       .description('sign in through the browser')
       .option('--no-browser', 'print the URL without opening a browser')
       .option('--api-url <url>', 'API origin to sign in to')

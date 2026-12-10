@@ -41,6 +41,34 @@ const link = (obj: object) => {
   writeFileSync(join(dir, '.foxnose', 'config.json'), JSON.stringify(obj));
 };
 
+describe('an organization that was asked for but has no profile', () => {
+  const base = () => ({ cwd: dir, config: config() });
+
+  it('never falls back to the default profile (flag)', () => {
+    const ctx = resolveContext({ org: 'typo' }, {}, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.profile).toBeUndefined();
+    expect(ctx).toMatchObject({ org: 'typo', project: undefined, env: undefined });
+  });
+
+  it('never falls back to the default profile (FOXNOSE_ORG)', () => {
+    const ctx = resolveContext({}, { FOXNOSE_ORG: 'typo' }, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.org).toBe('typo');
+  });
+
+  it('never falls back to the default profile (link file)', () => {
+    link({ org: 'typo' });
+    const ctx = resolveContext({}, {}, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.org).toBe('typo');
+  });
+
+  it('still selects an existing profile by name', () => {
+    expect(resolveContext({ org: 'org1' }, {}, base()).profileId).toBe(profileId(API, 'org1'));
+  });
+});
+
 describe('resolveContext', () => {
   it('resolves org, project and env in order: flags, env vars, link file, profile', () => {
     const cfg = config();

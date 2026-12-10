@@ -39,11 +39,13 @@ export async function runLogout(
     warn,
   });
   const config = readConfig(io.env);
+  const own = ctx.profile && (!ctx.org || ctx.profile.org === ctx.org);
+  if (!flags.all && !own && ctx.org) warn(`No sign-in for org ${ctx.org}`);
   const ids = flags.all
     ? Object.entries(config.profiles)
         .filter(([, profile]) => profile.apiUrl === ctx.apiUrl)
         .map(([id]) => id)
-    : ctx.profileId
+    : ctx.profileId && own
       ? [ctx.profileId]
       : [];
 

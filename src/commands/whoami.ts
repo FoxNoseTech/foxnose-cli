@@ -88,10 +88,15 @@ export async function runWhoami(
   deps: SessionCommandDeps = {},
 ): Promise<void> {
   const json = wantsJson({ json: flags.json }, io.env);
-  const ctx = resolveContext({ apiUrl: flags.apiUrl, org: flags.org }, io.env, {
+  const resolved0 = resolveContext({ apiUrl: flags.apiUrl, org: flags.org }, io.env, {
     cwd: deps.cwd,
     warn: warnTo(io),
   });
+  // Never act on a profile of another organization than the one asked for.
+  const ctx =
+    resolved0.profile && resolved0.org && resolved0.profile.org !== resolved0.org
+      ? { ...resolved0, profileId: undefined, profile: undefined }
+      : resolved0;
   const store = openCredentialStore(io, deps);
 
   await withGuardedFetch(ctx.apiUrl, deps, async (fetchImpl) => {

@@ -302,6 +302,27 @@ describe('logout racing a new sign-in', () => {
   });
 });
 
+describe('an unknown --org', () => {
+  it('logout leaves the default profile alone and sends no revoke', async () => {
+    const t = await h.seed();
+    const { code, io } = await run(['logout', '--org', 'typo', '--json']);
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out())).toEqual({ logged_out: [] });
+    expect(io.err()).toContain('No sign-in for org typo');
+    expect(h.core.revokeCalls).toEqual([]);
+    expect((await h.store.get(h.id))?.refreshToken).toBe(t.refreshToken);
+    expect(readConfig(h.env).profiles[h.id]).toBeDefined();
+  });
+
+  it('whoami exits 3 and does not report the default profile', async () => {
+    await h.seed();
+    const { code, io } = await run(['whoami', '--org', 'typo']);
+    expect(code).toBe(3);
+    expect(io.out()).toBe('');
+    expect(h.core.seen.some((r) => r.path === '/oauth/me')).toBe(false);
+  });
+});
+
 describe('foxnose whoami with FOXNOSE_TOKEN', () => {
   it('asks /oauth/me with that bearer token and prints the identity', async () => {
     const t = h.core.issue();

@@ -266,7 +266,8 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   const warn = warnTo(a.io);
   const commit = a.deps.updateConfig ?? realUpdateConfig;
   let old: Captured | undefined;
-  let wroteTokens = false;
+  let after: Record<StoreKind, Held> | undefined;
+  let wroteProfile: Profile | undefined;
   try {
     const config = readConfig(a.io.env);
     old = await capture(a, config);
@@ -279,7 +280,8 @@ async function saveLogin(a: SaveArgs): Promise<void> {
       });
     if (!a.held.stillHeld()) throw lockLost();
     if (!(await a.store.compareAndSet(a.id, fingerprint(old.tokens), a.stored))) throw lockLost();
-    wroteTokens = true;
+    // What each backend holds now, so a rollback undoes only what this login put there.
+    after = await readBackends(a);
     const kind = await storedIn(a.store, a.id, a.stored);
     const profile: Profile = {
       apiUrl: a.apiUrl,
@@ -292,6 +294,7 @@ async function saveLogin(a: SaveArgs): Promise<void> {
       storage: kind,
       ...loginDefaults(a.me, a.flags.env, old.profile),
     };
+    wroteProfile = profile;
     await commit(
       (cfg) => ({
         defaultProfiles: { ...cfg.defaultProfiles, [a.apiUrl]: a.id },
@@ -300,7 +303,7 @@ async function saveLogin(a: SaveArgs): Promise<void> {
       a.io.env,
     );
   } catch (err) {
-    const restored = await restore(a, old, wroteTokens);
+    const restored = await restore(a, old, after, wroteProfile);
     const revoked = await revokeQuietly(a.oauth, a.stored.refreshToken, warn);
     a.outcome.revoked = true;
     const cause = err instanceof CliError ? err.message : 'the credentials could not be written';
@@ -310,9 +313,11 @@ async function saveLogin(a: SaveArgs): Promise<void> {
           ? 'The new sign-in was revoked.'
           : 'The new sign-in could not be revoked; revoke it in the dashboard.'
       }${
-        restored
-          ? ' Your previous sign-in is unchanged.'
-          : ' Your previous sign-in could not be restored; run foxnose login again.'
+        !restored.ok
+          ? ' Your previous sign-in could not be restored; run foxnose login again.'
+          : restored.keptNewer
+            ? ' A newer sign-in was kept.'
+            : ' Your previous sign-in is unchanged.'
       }`,
       { exitCode: 1, code: 'storage_failed' },
     );
@@ -345,7 +350,7 @@ async function storedIn(
 }
 
 /** Reads every backend separately, so a rollback can put each one back exactly. */
-async function capture(a: SaveArgs, config: Config): Promise<Captured> {
+async function readBackends(a: SaveArgs): Promise<Record<StoreKind, Held>> {
   const read = async (kind: StoreKind): Promise<Held> => {
     try {
       return await a.store.getFrom(kind, a.id);
@@ -353,7 +358,11 @@ async function capture(a: SaveArgs, config: Config): Promise<Captured> {
       return 'unknown';
     }
   };
-  const backends = { keychain: await read('keychain'), file: await read('file') };
+  return { keychain: await read('keychain'), file: await read('file') };
+}
+
+async function capture(a: SaveArgs, config: Config): Promise<Captured> {
+  const backends = await readBackends(a);
   const profile = config.profiles[a.id];
   const order: StoreKind[] =
     profile?.storage === 'file' ? ['file', 'keychain'] : ['keychain', 'file'];
@@ -368,55 +377,76 @@ async function capture(a: SaveArgs, config: Config): Promise<Captured> {
   };
 }
 
-/** Puts the captured backends and config entries back. Returns false if any step failed. */
+/**
+ * Puts the captured state back, but only where it still is what this login left: an entry
+ * that another login or logout has replaced since is theirs and stays.
+ */
 async function restore(
   a: SaveArgs,
   old: Captured | undefined,
-  wroteTokens: boolean,
-): Promise<boolean> {
-  if (!old) return true; // nothing was changed before the capture failed
-  let ok = true;
-  for (const kind of ['keychain', 'file'] as StoreKind[]) {
-    const held = old.backends[kind];
-    // Tokens this login never wrote may belong to someone else by now.
-    if (held === 'unknown' || !wroteTokens) continue; // never readable, so never touched
-    try {
-      if (held) await a.store.setIn(kind, a.id, held);
-      else await a.store.deleteFrom(kind, a.id);
-    } catch {
-      ok = false;
-    }
-  }
-  if (wroteTokens && !old.credentialsFileExisted) {
-    // Deleting the last entry leaves an empty file behind that was not there before.
-    const path = join(configDir(a.io.env), 'credentials.json');
-    try {
-      if (existsSync(path) && Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
-        unlinkSync(path);
+  after: Record<StoreKind, Held> | undefined,
+  wroteProfile: Profile | undefined,
+): Promise<{ ok: boolean; keptNewer: boolean }> {
+  const result = { ok: true, keptNewer: false };
+  if (!old) return result; // nothing was changed before the capture failed
+  if (after) {
+    for (const kind of ['keychain', 'file'] as StoreKind[]) {
+      const held = old.backends[kind];
+      const left = after[kind];
+      if (held === 'unknown' || left === 'unknown') continue; // never readable, so never touched
+      if (fingerprintOf(held) === fingerprintOf(left)) continue; // this login did not change it
+      try {
+        const done = await a.store.compareAndSetIn(kind, a.id, fingerprint(left), held);
+        if (!done) result.keptNewer = true;
+      } catch {
+        result.ok = false;
       }
-    } catch {
-      ok = false;
+    }
+    if (!old.credentialsFileExisted) {
+      // Deleting the last entry leaves an empty file behind that was not there before.
+      const path = join(configDir(a.io.env), 'credentials.json');
+      try {
+        if (existsSync(path) && Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
+          unlinkSync(path);
+        }
+      } catch {
+        result.ok = false;
+      }
     }
   }
-  try {
-    const now = entriesOf(readConfig(a.io.env), a.id, a.apiUrl);
-    const before = { profile: old.profile, defaultProfile: old.defaultProfile };
-    if (JSON.stringify(now) !== JSON.stringify(before)) {
+  const current = wroteProfile ? readConfig(a.io.env) : undefined;
+  const touched =
+    current !== undefined &&
+    (JSON.stringify(current.profiles[a.id]) === JSON.stringify(wroteProfile) ||
+      current.defaultProfiles[a.apiUrl] === a.id);
+  if (wroteProfile && touched) {
+    try {
       await realUpdateConfig((cfg) => {
         const profiles = { ...cfg.profiles };
         const defaults = { ...cfg.defaultProfiles };
-        if (old.profile) profiles[a.id] = old.profile;
-        else delete profiles[a.id];
-        if (old.defaultProfile !== undefined) defaults[a.apiUrl] = old.defaultProfile;
-        else delete defaults[a.apiUrl];
+        // Each entry is put back only while it is still the one this login wrote.
+        if (JSON.stringify(profiles[a.id]) === JSON.stringify(wroteProfile)) {
+          if (old.profile) profiles[a.id] = old.profile;
+          else delete profiles[a.id];
+        } else if (JSON.stringify(profiles[a.id]) !== JSON.stringify(old.profile)) {
+          result.keptNewer = true;
+        }
+        if (defaults[a.apiUrl] === a.id) {
+          if (old.defaultProfile !== undefined) defaults[a.apiUrl] = old.defaultProfile;
+          else delete defaults[a.apiUrl];
+        } else if (defaults[a.apiUrl] !== old.defaultProfile) {
+          result.keptNewer = true;
+        }
         return { defaultProfiles: defaults, profiles };
       }, a.io.env);
+    } catch {
+      result.ok = false;
     }
-  } catch {
-    ok = false;
   }
-  return ok;
+  return result;
 }
+
+const fingerprintOf = (held: Held) => JSON.stringify(fingerprint(held === 'unknown' ? null : held));
 
 export function loginCommand(deps: LoginDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {

@@ -19,6 +19,13 @@ export interface CredentialStore {
   delete(id: string): Promise<void>;
   /** Conditional replace or (null) delete; see `TokenStore.compareAndSet`. */
   compareAndSet(id: string, expected: ExpectedEntry, next: StoredTokens | null): Promise<boolean>;
+  /** Like `compareAndSet`, but on one backend only (used to undo a write there). */
+  compareAndSetIn(
+    kind: StoreKind,
+    id: string,
+    expected: ExpectedEntry,
+    next: StoredTokens | null,
+  ): Promise<boolean>;
   /** The entry in one backend only. Throws when that backend cannot be read. */
   getFrom(kind: StoreKind, id: string): Promise<StoredTokens | null>;
   /** Writes one backend only, leaving the other untouched. */
@@ -303,6 +310,26 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
           if (!matchesEntry(current, expected)) return false;
           if (next === null) await store.delete(id);
           else await store.set(id, next);
+          return true;
+        },
+        { dir: configDir(env) },
+      );
+    },
+
+    async compareAndSetIn(kind, id, expected, next) {
+      const name = `cas-${createHash('sha256').update(account(id)).digest('hex').slice(0, 24)}`;
+      return withLock(
+        name,
+        async () => {
+          let current: StoredTokens | null = null;
+          try {
+            current = await store.getFrom(kind, id);
+          } catch (err) {
+            if (expected !== 'absent') throw err;
+          }
+          if (!matchesEntry(current, expected)) return false;
+          if (next === null) await store.deleteFrom(kind, id);
+          else await store.setIn(kind, id, next);
           return true;
         },
         { dir: configDir(env) },

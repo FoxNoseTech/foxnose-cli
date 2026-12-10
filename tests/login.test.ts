@@ -7,7 +7,7 @@ import { refreshLockName } from '../src/sdk/tokenSession.js';
 import { hostname } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loginCommand, deviceLabel, type LoginDeps } from '../src/commands/login.js';
-import { readConfig } from '../src/config/store.js';
+import { readConfig, updateConfig } from '../src/config/store.js';
 import { CliError } from '../src/output/errors.js';
 import { createTokenSession } from '../src/auth/credentials.js';
 import { main } from '../src/main.js';
@@ -777,6 +777,56 @@ describe('a login that loses its turn', () => {
     expect((await h.store.get(h.id))?.refreshToken).toBe(other.refreshToken);
     expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
     expect(h.core.grantAlive(other.grant)).toBe(true);
+  });
+});
+
+describe('a login that fails while another sign-in replaces the profile', () => {
+  const installNewer = async () => {
+    const newer = h.core.issue();
+    await h.store.set(h.id, {
+      accessToken: newer.accessToken,
+      refreshToken: newer.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    await updateConfig(
+      (c) => ({
+        ...c,
+        profiles: { ...c.profiles, [h.id]: { ...c.profiles[h.id]!, user: 'newer@example.test' } },
+      }),
+      h.env,
+    );
+    return newer;
+  };
+
+  it('replacement before our write: both its credentials and its profile are untouched', async () => {
+    await h.seed();
+    let newer!: Awaited<ReturnType<typeof installNewer>>;
+    const { code } = await login(async (u) => void (await approve(u)), [], {
+      beforeWrite: async () => {
+        newer = await installNewer();
+      },
+    });
+    expect(code).toBe(1);
+    expect((await h.store.get(h.id))?.refreshToken).toBe(newer.refreshToken);
+    expect(readConfig(h.env).profiles[h.id]?.user).toBe('newer@example.test');
+    expect(readConfig(h.env).defaultProfiles[h.core.origin]).toBe(h.id);
+  });
+
+  it('replacement between our write and our failing config commit: it survives the rollback', async () => {
+    await h.seed();
+    let newer!: Awaited<ReturnType<typeof installNewer>>;
+    const { code, io } = await login(async (u) => void (await approve(u)), [], {
+      updateConfig: async () => {
+        newer = await installNewer();
+        throw new CliError('disk full', { exitCode: 1 });
+      },
+    });
+    expect(code).toBe(1);
+    expect(errorOf(io).error.message).toContain('A newer sign-in was kept');
+    expect((await h.store.get(h.id))?.refreshToken).toBe(newer.refreshToken);
+    expect(readConfig(h.env).profiles[h.id]?.user).toBe('newer@example.test');
+    expect(h.core.grantAlive(newer.grant)).toBe(true);
+    expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
   });
 });
 

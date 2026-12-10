@@ -830,6 +830,55 @@ describe('a login that fails while another sign-in replaces the profile', () => 
   });
 });
 
+describe('a login that stalls right after its credentials were written', () => {
+  /** Stalls past the lock threshold; a complete second login runs in the gap. */
+  async function stalled(over: LoginDeps) {
+    await h.seed();
+    const rival = { done: false };
+    const result = await login(async (u) => void (await approve(u)), [], {
+      fetchImpl: fetch,
+      lockOptions: { pollMs: 10, heartbeat: false, staleMs: 250 },
+      afterTokenWrite: async () => {
+        h.core.meExtra = { level: 'viewer' };
+        const second = await login(async (u) => void (await approve(u)), [], {
+          fetchImpl: fetch,
+          lockOptions: { pollMs: 10, staleMs: 250 },
+        });
+        rival.done = second.code === 0;
+      },
+      ...over,
+    });
+    return { ...result, rival };
+  }
+
+  const expectReplacementSurvives = async () => {
+    const [first, second] = h.core.exchanged;
+    expect((await h.store.get(h.id))?.refreshToken).toBe(second!.refreshToken);
+    expect(readConfig(h.env).profiles[h.id]?.level).toBe('viewer');
+    expect(h.core.grantAlive(second!.grant)).toBe(true);
+    expect(h.core.grantAlive(first!.grant)).toBe(false);
+  };
+
+  it('with a config commit that would succeed, the replacement keeps its credentials and profile', async () => {
+    const { code, io, rival } = await stalled({});
+    expect(rival.done).toBe(true);
+    expect(code).toBe(1);
+    expect(errorOf(io).error.message).toContain('took over');
+    await expectReplacementSurvives();
+  });
+
+  it('with a failing config commit, the rollback leaves the replacement alone', async () => {
+    const { code, rival } = await stalled({
+      updateConfig: async () => {
+        throw new CliError('disk full', { exitCode: 1 });
+      },
+    });
+    expect(rival.done).toBe(true);
+    expect(code).toBe(1);
+    await expectReplacementSurvives();
+  });
+});
+
 describe('deviceLabel', () => {
   it('keeps printable text and cuts to 64 characters', () => {
     expect(deviceLabel('host\n\u0007name')).toBe('host name');

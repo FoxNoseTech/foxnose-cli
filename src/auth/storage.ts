@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { join } from 'node:path';
-import { matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
+import { fingerprint, matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
 import { withLock } from '../util/lock.js';
 import { readConfig } from '../config/store.js';
 import { CliError } from '../output/errors.js';
@@ -13,10 +13,25 @@ export type StoreKind = 'keychain' | 'file';
 
 export type { StoredTokens };
 
+/** What a conditional write did, captured inside its critical section. */
+export interface WriteReceipt {
+  written: boolean;
+  /** Where the entry was written; null when nothing was, or the entry was deleted. */
+  backend: StoreKind | null;
+  /** The fingerprint of exactly what was written. */
+  fingerprint: ExpectedEntry;
+}
+
 export interface CredentialStore {
   get(id: string): Promise<StoredTokens | null>;
   set(id: string, tokens: StoredTokens): Promise<StoreKind>;
   delete(id: string): Promise<void>;
+  /** Like `compareAndSet`, with a receipt of what was written and where. */
+  writeIfMatches(
+    id: string,
+    expected: ExpectedEntry,
+    next: StoredTokens | null,
+  ): Promise<WriteReceipt>;
   /** Conditional replace or (null) delete; see `TokenStore.compareAndSet`. */
   compareAndSet(id: string, expected: ExpectedEntry, next: StoredTokens | null): Promise<boolean>;
   /** Like `compareAndSet`, but on one backend only (used to undo a write there). */
@@ -295,10 +310,14 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
      * writer that was stalled and resumed cannot overwrite what another process stored since.
      */
     async compareAndSet(id, expected, next) {
+      return (await store.writeIfMatches(id, expected, next)).written;
+    },
+
+    async writeIfMatches(id, expected, next) {
       const name = `cas-${createHash('sha256').update(account(id)).digest('hex').slice(0, 24)}`;
       return withLock(
         name,
-        async () => {
+        async (): Promise<WriteReceipt> => {
           let current: StoredTokens | null = null;
           try {
             current = await store.get(id);
@@ -307,10 +326,22 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
             // nothing may go on, and the write itself reports what it cannot do.
             if (expected !== 'absent') throw err;
           }
-          if (!matchesEntry(current, expected)) return false;
-          if (next === null) await store.delete(id);
-          else await store.set(id, next);
-          return true;
+          if (!matchesEntry(current, expected)) {
+            return { written: false, backend: null, fingerprint: fingerprint(current) };
+          }
+          if (next === null) {
+            await store.delete(id);
+            return { written: true, backend: null, fingerprint: 'absent' };
+          }
+          await store.set(id, next);
+          let backend: StoreKind = 'keychain';
+          try {
+            const inFile = await file.get(id);
+            if (inFile?.refreshToken === next.refreshToken) backend = 'file';
+          } catch {
+            /* the entry went to the keychain */
+          }
+          return { written: true, backend, fingerprint: fingerprint(next) };
         },
         { dir: configDir(env) },
       );

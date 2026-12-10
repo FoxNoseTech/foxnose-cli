@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Command } from 'commander';
 import { startLoopback } from '../auth/loopback.js';
 import { newState, pkcePair } from '../auth/pkce.js';
-import type { CredentialStore, StoreKind } from '../auth/storage.js';
+import type { CredentialStore, StoreKind, WriteReceipt } from '../auth/storage.js';
 import { resolveContext } from '../config/context.js';
 import {
   profileId,
@@ -19,7 +19,7 @@ import { CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import { refreshLockName } from '../sdk/tokenSession.js';
-import { fingerprint, type LockHandle, type StoredTokens } from '../sdk/types.js';
+import { fingerprint, matchesEntry, type LockHandle, type StoredTokens } from '../sdk/types.js';
 import { openBrowser as defaultOpenBrowser } from '../util/openBrowser.js';
 import type { CommandRegistrar } from './index.js';
 import {
@@ -42,6 +42,8 @@ export interface LoginDeps extends SessionCommandDeps {
   hostname?: () => string;
   /** Runs after the old state is captured and before anything is written; a test seam. */
   beforeWrite?: () => Promise<void>;
+  /** Runs right after this login's credentials were written; a test seam. */
+  afterTokenWrite?: () => Promise<void>;
   /** Writes the profile and the origin's default. Tests inject failures here. */
   updateConfig?: typeof realUpdateConfig;
 }
@@ -266,7 +268,7 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   const warn = warnTo(a.io);
   const commit = a.deps.updateConfig ?? realUpdateConfig;
   let old: Captured | undefined;
-  let after: Record<StoreKind, Held> | undefined;
+  let receipt: WriteReceipt | undefined;
   let wroteProfile: Profile | undefined;
   try {
     const config = readConfig(a.io.env);
@@ -279,10 +281,13 @@ async function saveLogin(a: SaveArgs): Promise<void> {
         code: 'lock_lost',
       });
     if (!a.held.stillHeld()) throw lockLost();
-    if (!(await a.store.compareAndSet(a.id, fingerprint(old.tokens), a.stored))) throw lockLost();
-    // What each backend holds now, so a rollback undoes only what this login put there.
-    after = await readBackends(a);
-    const kind = await storedIn(a.store, a.id, a.stored);
+    receipt = await a.store.writeIfMatches(a.id, fingerprint(old.tokens), a.stored);
+    if (!receipt.written || !receipt.backend) {
+      receipt = undefined;
+      throw lockLost();
+    }
+    await a.deps.afterTokenWrite?.();
+    const kind = receipt.backend;
     const profile: Profile = {
       apiUrl: a.apiUrl,
       org: a.me.organization.key,
@@ -294,16 +299,21 @@ async function saveLogin(a: SaveArgs): Promise<void> {
       storage: kind,
       ...loginDefaults(a.me, a.flags.env, old.profile),
     };
+    // The credentials this login wrote must still be there, and the lock still ours, before the
+    // profile that points at them is committed.
+    const written = receipt;
+    const stored = await a.store.getFrom(written.backend as StoreKind, a.id);
+    if (!a.held.stillHeld() || !matchesEntry(stored, written.fingerprint)) throw lockLost();
     wroteProfile = profile;
-    await commit(
-      (cfg) => ({
+    await commit((cfg) => {
+      if (!a.held.stillHeld()) throw lockLost();
+      return {
         defaultProfiles: { ...cfg.defaultProfiles, [a.apiUrl]: a.id },
         profiles: { ...cfg.profiles, [a.id]: profile },
-      }),
-      a.io.env,
-    );
+      };
+    }, a.io.env);
   } catch (err) {
-    const restored = await restore(a, old, after, wroteProfile);
+    const restored = await restore(a, old, receipt, wroteProfile);
     const revoked = await revokeQuietly(a.oauth, a.stored.refreshToken, warn);
     a.outcome.revoked = true;
     const cause = err instanceof CliError ? err.message : 'the credentials could not be written';
@@ -332,20 +342,6 @@ async function saveLogin(a: SaveArgs): Promise<void> {
     } catch {
       warn('Could not revoke your previous sign-in; it stays valid until it expires.');
     }
-  }
-}
-
-/** Which backend now holds `tokens`. */
-async function storedIn(
-  store: CredentialStore,
-  id: string,
-  tokens: StoredTokens,
-): Promise<StoreKind> {
-  try {
-    const inFile = await store.getFrom('file', id);
-    return inFile?.refreshToken === tokens.refreshToken ? 'file' : 'keychain';
-  } catch {
-    return 'keychain';
   }
 }
 
@@ -384,20 +380,28 @@ async function capture(a: SaveArgs, config: Config): Promise<Captured> {
 async function restore(
   a: SaveArgs,
   old: Captured | undefined,
-  after: Record<StoreKind, Held> | undefined,
+  receipt: WriteReceipt | undefined,
   wroteProfile: Profile | undefined,
 ): Promise<{ ok: boolean; keptNewer: boolean }> {
   const result = { ok: true, keptNewer: false };
   if (!old) return result; // nothing was changed before the capture failed
-  if (after) {
+  if (receipt) {
     for (const kind of ['keychain', 'file'] as StoreKind[]) {
       const held = old.backends[kind];
-      const left = after[kind];
-      if (held === 'unknown' || left === 'unknown') continue; // never readable, so never touched
-      if (fingerprintOf(held) === fingerprintOf(left)) continue; // this login did not change it
+      if (held === 'unknown') continue; // never readable, so never touched
       try {
-        const done = await a.store.compareAndSetIn(kind, a.id, fingerprint(left), held);
-        if (!done) result.keptNewer = true;
+        if (kind === receipt.backend) {
+          if (fingerprintOf(held) === JSON.stringify(receipt.fingerprint)) continue;
+          // Undo exactly the entry this login wrote; a replacement stays.
+          const done = await a.store.compareAndSetIn(kind, a.id, receipt.fingerprint, held);
+          if (!done) result.keptNewer = true;
+        } else if (held) {
+          // The other backend may have lost its old entry when this one was written.
+          const done = await a.store.compareAndSetIn(kind, a.id, 'absent', held);
+          if (!done && fingerprintOf(await a.store.getFrom(kind, a.id)) !== fingerprintOf(held)) {
+            result.keptNewer = true;
+          }
+        }
       } catch {
         result.ok = false;
       }

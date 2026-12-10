@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { join } from 'node:path';
 import { fingerprint, matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
 import { withLock } from '../util/lock.js';
@@ -15,15 +15,19 @@ import { configDir } from '../config/paths.js';
  * added in between cannot be lost.
  */
 export async function removeFileIfEmpty(path: string): Promise<void> {
-  await withLock(basename(path), async () => {
-    try {
-      if (Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
-        rmSync(path, { force: true });
+  await withLock(
+    basename(path),
+    async () => {
+      try {
+        if (Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
+          rmSync(path, { force: true });
+        }
+      } catch {
+        // Unreadable or already gone: leave it alone.
       }
-    } catch {
-      // Unreadable or already gone: leave it alone.
-    }
-  });
+    },
+    { dir: dirname(path) },
+  );
 }
 
 export type StoreKind = 'keychain' | 'file';

@@ -18,7 +18,11 @@ export interface MgmtHarness extends Harness {
   /** Runs the resource commands with env, project and org already resolvable. */
   run(
     args: string[],
-    opts?: { env?: Record<string, string>; io?: Partial<Pick<Io, 'stdin'>> },
+    opts?: {
+      env?: Record<string, string>;
+      io?: Partial<Pick<Io, 'stdin'>>;
+      fetchImpl?: typeof fetch;
+    },
   ): Promise<{ code: number; io: TestIo }>;
   /** The management-API requests the mock saw, in order. */
   mgmtSeen(): SeenRequest[];
@@ -48,7 +52,7 @@ export async function mgmtHarness(): Promise<MgmtHarness> {
         env: { ...h.env, FOXNOSE_ENV: 'dev', FOXNOSE_PROJECT: 'proj', ...opts.env },
       });
       if (opts.io?.stdin) io.stdin = opts.io.stdin;
-      const deps = { cwd, lockOptions: { pollMs: 10 } };
+      const deps = { cwd, lockOptions: { pollMs: 10 }, fetchImpl: opts.fetchImpl };
       const commands = [
         resourceCommands(resourceSpecs, deps),
         apiCommand(deps),

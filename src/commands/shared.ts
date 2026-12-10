@@ -1,7 +1,11 @@
 import { cliErrors } from '../auth/credentials.js';
 import { openStore, type CredentialStore, type KeyringLike } from '../auth/storage.js';
 import type { Io } from '../io.js';
-import { installFetchGuard, type RecordedRequest } from '../net/fetchGuard.js';
+import {
+  installFetchGuard,
+  type ObservedResponse,
+  type RecordedRequest,
+} from '../net/fetchGuard.js';
 import { resolveContext, type Context, type ContextFlags } from '../config/context.js';
 import { OAuthClient } from '../sdk/oauthClient.js';
 import type { LockRunner } from '../sdk/types.js';
@@ -43,18 +47,23 @@ export function lockRunner(io: Io, deps: SessionCommandDeps): LockRunner {
 /**
  * Runs `fn` with the fetch guard installed: every request reaches only `apiOrigin`, and no
  * redirect is followed. `fn` gets the guard's internal fetch (for the OAuth client) and, in
- * dry-run mode, the list the guard fills with the writes it recorded instead of sending.
+ * dry-run mode, the list the guard fills with the writes it recorded instead of sending, and the
+ * statuses the API answered.
  */
 export async function withGuardedFetch<T>(
   apiOrigin: string,
   deps: SessionCommandDeps,
-  fn: (fetchImpl: typeof fetch, recorded: RecordedRequest[]) => Promise<T>,
+  fn: (
+    fetchImpl: typeof fetch,
+    recorded: RecordedRequest[],
+    responses: ObservedResponse[],
+  ) => Promise<T>,
   opts: { dryRun?: boolean } = {},
 ): Promise<T> {
-  if (deps.fetchImpl) return fn(deps.fetchImpl, []);
+  if (deps.fetchImpl) return fn(deps.fetchImpl, [], []);
   const guard = installFetchGuard({ apiOrigin, dryRun: opts.dryRun === true });
   try {
-    return await fn(guard.internalFetch, guard.recorded);
+    return await fn(guard.internalFetch, guard.recorded, guard.responses);
   } finally {
     guard.uninstall();
   }

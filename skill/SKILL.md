@@ -19,6 +19,7 @@ Use the `foxnose` command to read and change a FoxNose project.
 - Resource commands that write, and `api` with a method other than `GET`, take `--dry-run`. Run them with `--dry-run` first, show the person what would be sent, and run them for real only after they agree.
 - Resource commands that delete or remove, and `api DELETE`, need `--yes` without a terminal. Pass `--yes` only after the person has explicitly said to go ahead with that exact change.
 - Run `logout` only when the person asks for it: it revokes the sign-in.
+- A delete that prints `"pending": true` was accepted and finishes in the background; the resource can still be read for a while. To confirm it is gone, repeat `get` until it exits 5.
 - Never print or store keys, tokens or secrets in files you create.
 
 ## Exit codes

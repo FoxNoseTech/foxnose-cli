@@ -1,7 +1,7 @@
 import { ManagementClient } from '@foxnose/sdk';
 import { cliErrors, resolveAuth } from '../auth/credentials.js';
 import type { Io } from '../io.js';
-import type { RecordedRequest } from '../net/fetchGuard.js';
+import type { ObservedResponse, RecordedRequest } from '../net/fetchGuard.js';
 import { EXIT, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { collect } from '../sdk/paginate.js';
@@ -76,13 +76,16 @@ export async function withManagementClient<T>(
     client: ManagementClient,
     recorded: RecordedRequest[],
     retry: <R>(run: () => Promise<R>) => Promise<R>,
+    responses: ObservedResponse[],
   ) => Promise<T>,
 ): Promise<T> {
   const store = openCredentialStore(io, deps);
+  // The management SDK uses the global fetch, so the guard is always installed here: an
+  // injected fetch would leave its requests unchecked, dry runs unrecorded and statuses unseen.
   return withGuardedFetch(
     target.apiUrl,
-    deps,
-    async (fetchImpl, recorded) => {
+    { ...deps, fetchImpl: undefined },
+    async (fetchImpl, recorded, responses) => {
       const resolved = await resolveAuth(
         { apiUrl: target.apiUrl, profileId: target.profileId },
         { env: io.env, store, fetchImpl, lockOptions: deps.lockOptions },
@@ -93,7 +96,7 @@ export async function withManagementClient<T>(
         auth: resolved.auth,
       });
       try {
-        return await fn(client, recorded, (run) => withAuthRetry(resolved.session, run));
+        return await fn(client, recorded, (run) => withAuthRetry(resolved.session, run), responses);
       } finally {
         client.close();
       }
@@ -165,7 +168,8 @@ export async function runResource(
       environmentKey: spec.scope === 'env' ? ctx.env : '_',
       dryRun,
     },
-    async (client, recorded, retry) => {
+    async (client, recorded, retry, responses) => {
+      const sent = responses.length;
       const result = await retry(async () => {
         const answer = await verb.run(client, ctx, positional, body, flags);
         return name === 'list'
@@ -182,10 +186,27 @@ export async function runResource(
         );
         return;
       }
-      output(result, name === 'list', verb.oneTimeSecret === true, spec, json, io);
+      output(
+        markPending(result, responses.slice(sent)),
+        name === 'list',
+        verb.oneTimeSecret === true,
+        spec,
+        json,
+        io,
+      );
     },
   );
   return EXIT.ok;
+}
+
+/**
+ * A delete the API answered with 202 Accepted is queued, not done: the resource can still be read
+ * for a while. The status decides, so a route that turns asynchronous is reported as it answers.
+ */
+export function markPending(result: unknown, responses: ObservedResponse[]): unknown {
+  if (result === null || typeof result !== 'object' || !('deleted' in result)) return result;
+  const deletes = responses.filter((r) => r.method === 'DELETE');
+  return deletes[deletes.length - 1]?.status === 202 ? { ...result, pending: true } : result;
 }
 
 function output(

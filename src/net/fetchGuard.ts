@@ -7,8 +7,17 @@ export interface RecordedRequest {
   body?: unknown;
 }
 
+/** A response the API sent: the status is what a caller cannot get back from the SDK. */
+export interface ObservedResponse {
+  method: string;
+  url: string;
+  status: number;
+}
+
 export interface FetchGuard {
   recorded: RecordedRequest[];
+  /** Every request sent to the API, with the status it answered, in order. */
+  responses: ObservedResponse[];
   /** For the OAuth client only: origin-checked, never recorded, never short-circuited. */
   internalFetch: typeof fetch;
   uninstall(): void;
@@ -70,6 +79,7 @@ export function installFetchGuard(opts: { apiOrigin: string; dryRun: boolean }):
   installed = true;
   const original = globalThis.fetch;
   const recorded: RecordedRequest[] = [];
+  const responses: ObservedResponse[] = [];
   let counter = 0;
 
   const checked = (input: Parameters<typeof fetch>[0], init?: RequestInit): RequestInit => {
@@ -97,7 +107,9 @@ export function installFetchGuard(opts: { apiOrigin: string; dryRun: boolean }):
     const safeInit = checked(input, init);
     const method = requestMethod(input, init);
     if (!opts.dryRun || method === 'GET' || method === 'HEAD') {
-      return original(input, safeInit);
+      const response = await original(input, safeInit);
+      responses.push({ method, url: requestUrl(input), status: response.status });
+      return response;
     }
     const headers = headerRecord(input, init);
     recorded.push({
@@ -117,6 +129,7 @@ export function installFetchGuard(opts: { apiOrigin: string; dryRun: boolean }):
   globalThis.fetch = guarded;
   return {
     recorded,
+    responses,
     internalFetch,
     uninstall() {
       if (globalThis.fetch === guarded) globalThis.fetch = original;

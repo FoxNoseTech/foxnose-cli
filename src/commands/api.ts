@@ -94,7 +94,8 @@ export async function runApi(
     io,
     deps,
     { apiUrl: ctx.apiUrl, profileId: ctx.profileId, environmentKey: '_', dryRun },
-    async (client, recorded, retry) => {
+    async (client, recorded, retry, responses) => {
+      const sent = responses.length;
       const answer = await retry(() =>
         client.request(method, path, {
           params: Object.keys(params).length > 0 ? params : undefined,
@@ -109,7 +110,15 @@ export async function runApi(
         return;
       }
       // Structured and textual redaction apply: a secret in an answer is masked here.
-      writeResult(answer ?? { ok: true }, { json, stdout: io.stdout });
+      // An empty answer says nothing by itself: the status does (202 means queued, not done).
+      const status = responses.slice(sent).at(-1)?.status;
+      writeResult(
+        answer ??
+          (status === undefined
+            ? { ok: true }
+            : { ok: true, status, ...(status === 202 ? { pending: true } : {}) }),
+        { json, stdout: io.stdout },
+      );
     },
   );
 }

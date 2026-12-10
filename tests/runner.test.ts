@@ -179,6 +179,82 @@ describe('destructive commands', () => {
     ]);
   });
 
+  it('marks a delete the API accepted but has not finished (202) as pending', async () => {
+    await h.seed();
+    h.answer((req) => (req.method === 'DELETE' ? { status: 202 } : undefined));
+    const { code, io } = await h.run(['collections', 'delete', 'blog', '--yes', '--json']);
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out())).toEqual({ deleted: 'blog', pending: true });
+  });
+
+  it('takes pending from the status the API answered, not from the resource', async () => {
+    await h.seed();
+    h.answer((req) => (req.method === 'DELETE' ? { status: 204 } : undefined));
+    const done = await h.run(['collections', 'delete', 'blog', '--yes', '--json']);
+    expect(JSON.parse(done.io.out())).toEqual({ deleted: 'blog' });
+    h.answer((req) => (req.method === 'DELETE' ? { status: 202 } : undefined));
+    const pending = await h.run(['locales', 'delete', 'de', '--yes', '--json']);
+    expect(JSON.parse(pending.io.out())).toEqual({ deleted: 'de', pending: true });
+  });
+
+  it.each([
+    [401, 202, { deleted: 'blog', pending: true }],
+    [503, 202, { deleted: 'blog', pending: true }],
+    [503, 204, { deleted: 'blog' }],
+  ])('takes pending from the last DELETE: %i then %i', async (first, then, want) => {
+    await h.seed();
+    let calls = 0;
+    h.answer((req) => {
+      if (req.method !== 'DELETE') return undefined;
+      calls += 1;
+      return { status: calls === 1 ? first : then };
+    });
+    const { code, io } = await h.run(['collections', 'delete', 'blog', '--yes', '--json']);
+    expect(code).toBe(0);
+    expect(calls).toBe(2);
+    expect(JSON.parse(io.out())).toEqual(want);
+  });
+
+  it('sees the status with an injected fetch too: management calls are always guarded', async () => {
+    await h.seed();
+    h.answer((req) => (req.method === 'DELETE' ? { status: 202 } : undefined));
+    let injected = 0;
+    const fetchImpl: typeof fetch = (input, init) => {
+      injected += 1;
+      return fetch(input, init);
+    };
+    const { code, io } = await h.run(['collections', 'delete', 'blog', '--yes', '--json'], {
+      fetchImpl,
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out())).toEqual({ deleted: 'blog', pending: true });
+    expect(injected).toBe(0);
+  });
+
+  it('api prints the status of an empty 204 and a body as returned', async () => {
+    await h.seed();
+    h.answer((req) =>
+      req.method === 'DELETE' ? { status: 204 } : { status: 200, body: { key: 'de' } },
+    );
+    const empty = await h.run(['api', 'DELETE', '/v1/dev/locales/de/', '--yes', '--json']);
+    expect(JSON.parse(empty.io.out())).toEqual({ ok: true, status: 204 });
+    const body = await h.run(['api', 'GET', '/v1/dev/locales/de/', '--json']);
+    expect(JSON.parse(body.io.out())).toEqual({ key: 'de' });
+  });
+
+  it('explains pending in the help of a destructive verb', async () => {
+    const { io } = await h.run(['collections', 'delete', '--help']);
+    expect(io.out()).toContain('"pending": true');
+  });
+
+  it('api reports the status of an empty answer, and pending on 202', async () => {
+    await h.seed();
+    h.answer((req) => (req.method === 'DELETE' ? { status: 202 } : undefined));
+    const { code, io } = await h.run(['api', 'DELETE', '/v1/dev/locales/de/', '--yes', '--json']);
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out())).toEqual({ ok: true, status: 202, pending: true });
+  });
+
   it('CI never prompts, even on a terminal', async () => {
     await h.seed();
     const { code } = await h.run(['locales', 'delete', 'de'], {

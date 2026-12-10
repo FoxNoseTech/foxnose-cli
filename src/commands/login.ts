@@ -95,10 +95,10 @@ interface Captured {
   defaultProfile: string | undefined;
 }
 
-function entries(value: unknown): { key: string; project_key?: string }[] {
+function entries(value: unknown): { key: string; project_key?: string; deleted?: unknown }[] {
   return Array.isArray(value)
     ? value.filter(
-        (item): item is { key: string; project_key?: string } =>
+        (item): item is { key: string; project_key?: string; deleted?: unknown } =>
           item !== null &&
           typeof item === 'object' &&
           typeof (item as { key?: unknown }).key === 'string',
@@ -114,30 +114,35 @@ export function loginDefaults(
 ): { defaultProject?: string; defaultEnv?: string } {
   const projects = entries(me.projects);
   const environments = entries(me.environments);
+  const usable = environments.filter((e) => e.deleted !== true);
+  // a sign-in for some environments, or for projects on a server that lists them, names
+  // every environment it can use
+  const envScoped =
+    me.scope === 'environments' || (me.scope === 'projects' && environments.length > 0);
+  const reachable = (key: string | undefined, list: { key: string }[], scoped: boolean) =>
+    key !== undefined && (!scoped || list.some((i) => i.key === key));
   let defaultEnv: string | undefined;
   let defaultProject: string | undefined;
+  let keptEnv = false;
   if (envFlag) {
     defaultEnv = envFlag;
-  } else if (me.scope === 'environments' && environments.length === 1) {
-    defaultEnv = (environments[0] as { key: string }).key;
+  } else if ((me.scope === 'environments' || me.scope === 'projects') && usable.length === 1) {
+    defaultEnv = usable[0]!.key;
+  } else if (previous && reachable(previous.defaultEnv, usable, envScoped)) {
+    // a re-login keeps the default it was not asked to change, while it is still reachable
+    defaultEnv = previous.defaultEnv;
+    keptEnv = true;
   }
+  const projectKept =
+    previous !== undefined && reachable(previous.defaultProject, projects, me.scope === 'projects');
   if (defaultEnv) {
     defaultProject = environments.find((e) => e.key === defaultEnv)?.project_key;
-    if (!defaultProject && projects.length === 1)
-      defaultProject = (projects[0] as { key: string }).key;
+    if (!defaultProject && keptEnv && projectKept) defaultProject = previous!.defaultProject;
+    if (!defaultProject && projects.length === 1) defaultProject = projects[0]!.key;
   } else if (me.scope === 'projects' && projects.length === 1) {
-    defaultProject = (projects[0] as { key: string }).key;
-  }
-  // A re-login keeps the defaults it was not asked to change, while they are still reachable.
-  if (previous && !defaultEnv && !defaultProject) {
-    const reachable = (key: string | undefined, list: { key: string }[], scoped: boolean) =>
-      key !== undefined && (!scoped || list.some((i) => i.key === key));
-    if (reachable(previous.defaultEnv, environments, me.scope === 'environments')) {
-      defaultEnv = previous.defaultEnv;
-    }
-    if (reachable(previous.defaultProject, projects, me.scope === 'projects')) {
-      defaultProject = previous.defaultProject;
-    }
+    defaultProject = projects[0]!.key;
+  } else if (projectKept) {
+    defaultProject = previous!.defaultProject;
   }
   return {
     ...(defaultProject ? { defaultProject } : {}),

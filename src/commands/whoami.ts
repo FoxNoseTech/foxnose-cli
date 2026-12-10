@@ -77,7 +77,8 @@ function describeGrant(info: GrantInfo, json: boolean) {
     level: info.level,
     scope: info.scope,
     projects: projects.map(label).join(', ') || '(all)',
-    environments: environments.map(label).join(', ') || '(all)',
+    environments:
+      environments.map(label).join(', ') || (info.scope === 'organization' ? '(all)' : '(none)'),
     expires_at: info.expires_at,
   };
 }

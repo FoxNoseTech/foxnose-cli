@@ -11,7 +11,7 @@ Use the `foxnose` command to read and change a FoxNose project.
 
 1. Install once: `npm i -g @foxnose/cli`. Use `npx -y @foxnose/cli@<version>` only for a one-off run.
 2. Sign in: run `foxnose login --json`. It prints NDJSON: first a line with the sign-in URL, then, once the person approves, a line with the result. Give that URL to the person, ask them to open it and approve, and wait for the command to finish.
-3. Link the directory: `foxnose link --org <org> --project <project> --env <env>`. This writes `.foxnose/config.json`.
+3. Link the directory: `foxnose link --org <org> --project <project> --env <env>`. This writes `.foxnose/config.json`. If you do not know the environment key, run `foxnose whoami --json`: a sign-in for some projects or environments lists the environments it can use in `environments`. `foxnose link --json` without flags links the only one, or lists the choices and exits 2 when there are several.
 
 ## Rules
 

@@ -1,7 +1,8 @@
 import { cliErrors } from '../auth/credentials.js';
 import { openStore, type CredentialStore, type KeyringLike } from '../auth/storage.js';
 import type { Io } from '../io.js';
-import { installFetchGuard } from '../net/fetchGuard.js';
+import { installFetchGuard, type RecordedRequest } from '../net/fetchGuard.js';
+import { resolveContext, type Context, type ContextFlags } from '../config/context.js';
 import { OAuthClient } from '../sdk/oauthClient.js';
 import type { LockRunner } from '../sdk/types.js';
 import { withLock, type LockOptions } from '../util/lock.js';
@@ -39,19 +40,39 @@ export function lockRunner(io: Io, deps: SessionCommandDeps): LockRunner {
   return (name, fn) => withLock(name, fn, { dir: configDir(io.env), ...deps.lockOptions });
 }
 
-/** Runs `fn` with a fetch that only reaches `apiOrigin` and follows no redirect. */
+/**
+ * Runs `fn` with the fetch guard installed: every request reaches only `apiOrigin`, and no
+ * redirect is followed. `fn` gets the guard's internal fetch (for the OAuth client) and, in
+ * dry-run mode, the list the guard fills with the writes it recorded instead of sending.
+ */
 export async function withGuardedFetch<T>(
   apiOrigin: string,
   deps: SessionCommandDeps,
-  fn: (fetchImpl: typeof fetch) => Promise<T>,
+  fn: (fetchImpl: typeof fetch, recorded: RecordedRequest[]) => Promise<T>,
+  opts: { dryRun?: boolean } = {},
 ): Promise<T> {
-  if (deps.fetchImpl) return fn(deps.fetchImpl);
-  const guard = installFetchGuard({ apiOrigin, dryRun: false });
+  if (deps.fetchImpl) return fn(deps.fetchImpl, []);
+  const guard = installFetchGuard({ apiOrigin, dryRun: opts.dryRun === true });
   try {
-    return await fn(guard.internalFetch);
+    return await fn(guard.internalFetch, guard.recorded);
   } finally {
     guard.uninstall();
   }
+}
+
+/**
+ * The context of a command. A profile of another organization than the one asked for is never
+ * used: a typo must not act on someone else's sign-in.
+ */
+export function resolveCommandContext(
+  flags: ContextFlags,
+  io: Io,
+  deps: SessionCommandDeps,
+): Context {
+  const ctx = resolveContext(flags, io.env, { cwd: deps.cwd, warn: warnTo(io) });
+  return ctx.profile && ctx.org && ctx.profile.org !== ctx.org
+    ? { ...ctx, profileId: undefined, profile: undefined }
+    : ctx;
 }
 
 export function oauthClient(apiUrl: string, fetchImpl: typeof fetch): OAuthClient {

@@ -16,8 +16,26 @@ export type RefreshMode =
 export interface SeenRequest {
   method: string;
   path: string;
+  /** The query string without the leading "?". */
+  query: string;
   authorization?: string;
   form: Record<string, string>;
+  /** The parsed body of a JSON request. */
+  json?: unknown;
+}
+
+/** A management-API request, for a test's route handler. */
+export interface MgmtRequest {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  json?: unknown;
+  authorization?: string;
+}
+
+export interface MgmtReply {
+  status: number;
+  body?: unknown;
 }
 
 /** A stand-in for core's authorization server: refresh tokens rotate and reuse revokes the grant. */
@@ -40,6 +58,8 @@ export class MockCore {
   issuerOverride?: string;
   onRevoke?: (token: string) => void | Promise<void>;
   refreshDelayMs = 0;
+  /** Answers /v1/... and /organizations/... requests; returning undefined answers 404. */
+  mgmt?: (req: MgmtRequest) => MgmtReply | undefined | Promise<MgmtReply | undefined>;
   codes = new Map<string, { challenge?: string; used: boolean }>();
   /** The grants minted by authorization-code exchanges, newest last. */
   exchanged: { grant: string; accessToken: string; refreshToken: string }[] = [];
@@ -91,10 +111,14 @@ export class MockCore {
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
-    const form = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
-    const path = (req.url ?? '').split('?')[0] as string;
+    const text = Buffer.concat(chunks).toString();
+    const isJson = (req.headers['content-type'] ?? '').includes('application/json');
+    const form = isJson ? {} : Object.fromEntries(new URLSearchParams(text));
+    let parsed: unknown;
+    if (isJson && text) parsed = JSON.parse(text);
+    const [path, query = ''] = (req.url ?? '').split('?') as [string, string | undefined];
     const authorization = req.headers.authorization;
-    this.seen.push({ method: req.method ?? '', path, authorization, form });
+    this.seen.push({ method: req.method ?? '', path, query, authorization, form, json: parsed });
     const json = (status: number, body: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
@@ -135,6 +159,22 @@ export class MockCore {
       const found = this.refreshTokens.get(form.token ?? '');
       if (found) this.revokedGrants.add(found.grant);
       return json(200, {});
+    }
+    if (this.mgmt && (path.startsWith('/v1/') || path.startsWith('/organizations/'))) {
+      const reply = await this.mgmt({
+        method: req.method ?? '',
+        path,
+        query: new URLSearchParams(query),
+        json: parsed,
+        authorization,
+      });
+      if (reply) {
+        if (reply.body === undefined) {
+          res.writeHead(reply.status);
+          return void res.end();
+        }
+        return json(reply.status, reply.body);
+      }
     }
     if (path === '/echo') {
       return json(200, { received: this.echoAuthorization ? authorization : null });

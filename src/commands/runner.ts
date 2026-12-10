@@ -1,0 +1,182 @@
+import { ManagementClient } from '@foxnose/sdk';
+import { cliErrors, resolveAuth } from '../auth/credentials.js';
+import type { Io } from '../io.js';
+import { CliError, EXIT, usageError } from '../output/errors.js';
+import { wantsJson, writeResult } from '../output/render.js';
+import { collect } from '../sdk/paginate.js';
+import { withAuthRetry } from '../sdk/tokenSession.js';
+import { confirm, isInteractive, readBody } from '../util/input.js';
+import {
+  openCredentialStore,
+  resolveCommandContext,
+  withGuardedFetch,
+  type SessionCommandDeps,
+} from './shared.js';
+import { findVerb, type Ctx, type ResourceSpec } from './table.js';
+
+export const DEFAULT_LIMIT = 1000;
+
+/** The flags the generic runner reads; a verb's own flags travel in the same object. */
+export interface ResourceFlags {
+  org?: string;
+  project?: string;
+  env?: string;
+  apiUrl?: string;
+  data?: string;
+  limit?: string | number;
+  yes?: boolean;
+  dryRun?: boolean;
+  json?: boolean;
+  [flag: string]: unknown;
+}
+
+function parseLimit(value: string | number | undefined): number {
+  if (value === undefined) return DEFAULT_LIMIT;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(n) || n < 1) throw usageError('--limit must be a positive whole number');
+  return n;
+}
+
+/** The context a scope needs, or a usage error that names the flag that sets the missing part. */
+function scoped(spec: ResourceSpec, base: ReturnType<typeof resolveCommandContext>): Ctx {
+  const missing = (what: string, flag: string, envVar: string) =>
+    usageError(`No ${what}. Pass --${flag}, set ${envVar}, or run foxnose link.`);
+  if (spec.scope === 'env') {
+    if (!base.env) throw missing('environment', 'env', 'FOXNOSE_ENV');
+    return { apiUrl: base.apiUrl, org: base.org ?? '', project: base.project ?? '', env: base.env };
+  }
+  if (!base.org) throw missing('organization', 'org', 'FOXNOSE_ORG');
+  if (spec.scope === 'project' && !base.project)
+    throw missing('project', 'project', 'FOXNOSE_PROJECT');
+  return { apiUrl: base.apiUrl, org: base.org, project: base.project ?? '', env: '' };
+}
+
+const DRY_RUN_NOTE = 'Nothing was sent. Keys shown as dry-run-<n> would be assigned by the server.';
+
+/** Runs one verb of a resource: context, confirmation, auth, the call, then the output. */
+export async function runResource(
+  spec: ResourceSpec,
+  verbName: string,
+  positional: string[],
+  flags: ResourceFlags,
+  io: Io,
+  deps: SessionCommandDeps = {},
+): Promise<number> {
+  const found = findVerb(spec, verbName);
+  if (!found) throw usageError(`${spec.name} has no command ${verbName}`);
+  const { name, verb } = found;
+  const json = wantsJson(flags, io.env);
+  const dryRun = flags.dryRun === true;
+  if (dryRun && !verb.writes) {
+    throw usageError(`--dry-run applies to commands that write; ${spec.name} ${name} only reads`);
+  }
+  const limit = name === 'list' ? parseLimit(flags.limit) : DEFAULT_LIMIT;
+
+  const expected = spec.args.length + (verb.keys?.length ?? 0);
+  if (positional.length !== expected) {
+    throw usageError(
+      `${spec.name} ${name} takes ${expected} argument${expected === 1 ? '' : 's'}: ${[
+        ...spec.args,
+        ...(verb.keys ?? []),
+      ]
+        .map((a) => `<${a}>`)
+        .join(' ')}`,
+    );
+  }
+
+  const base = resolveCommandContext(
+    { org: flags.org, project: flags.project, env: flags.env, apiUrl: flags.apiUrl },
+    io,
+    deps,
+  );
+  const ctx = scoped(spec, base);
+
+  let body: unknown;
+  if (verb.body) {
+    if (flags.data === undefined) {
+      throw usageError(`${spec.name} ${name} needs --data: JSON or YAML, @file, or @- for stdin`);
+    }
+    body = await readBody(flags.data, { readStdin: io.stdin.readAll, cwd: deps.cwd });
+  }
+
+  // A dry run changes nothing, so it asks nothing.
+  if (verb.destructive && !dryRun) {
+    if (isInteractive(io, flags.yes === true)) {
+      const target = positional[positional.length - 1];
+      if (!(await confirm(io, `${name} ${spec.name} ${target}?`))) {
+        throw new CliError('Cancelled', { exitCode: EXIT.error, code: 'cancelled' });
+      }
+    } else if (flags.yes !== true) {
+      throw usageError(
+        `${spec.name} ${name} is destructive and cannot ask for confirmation here; pass --yes`,
+      );
+    }
+  }
+
+  const store = openCredentialStore(io, deps);
+  await withGuardedFetch(
+    ctx.apiUrl,
+    deps,
+    async (fetchImpl, recorded) => {
+      const resolved = await resolveAuth(
+        { apiUrl: ctx.apiUrl, profileId: base.profileId },
+        { env: io.env, store, fetchImpl, lockOptions: deps.lockOptions },
+      );
+      // Workspace routes (organizations, projects, environments) ignore the environment key
+      // in their path; the client still requires one.
+      const client = new ManagementClient({
+        baseUrl: ctx.apiUrl,
+        environmentKey: spec.scope === 'env' ? ctx.env : '_',
+        auth: resolved.auth,
+      });
+      try {
+        const result = await withAuthRetry(resolved.session, async () => {
+          const answer = await verb.run(client, ctx, positional, body, flags);
+          return name === 'list'
+            ? collect(client, answer as unknown[], limit, {
+                apiOrigin: ctx.apiUrl,
+                errors: cliErrors,
+              })
+            : answer;
+        });
+        if (dryRun) {
+          writeResult(
+            { dry_run: true, requests: recorded, note: DRY_RUN_NOTE },
+            { json, stdout: io.stdout },
+          );
+          return;
+        }
+        output(result, name === 'list', verb.oneTimeSecret === true, spec, json, io);
+      } finally {
+        client.close();
+      }
+    },
+    { dryRun },
+  );
+  return EXIT.ok;
+}
+
+function output(
+  result: unknown,
+  isList: boolean,
+  secret: boolean,
+  spec: ResourceSpec,
+  json: boolean,
+  io: Io,
+): void {
+  if (isList) {
+    const { results, truncated } = result as { results: unknown[]; truncated: boolean };
+    if (json) {
+      writeResult({ results, truncated }, { json, stdout: io.stdout });
+      return;
+    }
+    writeResult(results, { json, columns: spec.columns, stdout: io.stdout });
+    if (truncated) {
+      io.stderr.write('The list was cut at --limit; pass a larger --limit to see more.\n');
+    }
+    return;
+  }
+  const value = result === undefined ? { ok: true } : result;
+  writeResult(value, { json, columns: spec.columns, stdout: io.stdout, redact: !secret });
+  if (secret && !json) io.stdout.write('Shown once; store it now.\n');
+}

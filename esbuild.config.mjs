@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 await build({
@@ -7,7 +8,13 @@ await build({
   platform: 'node',
   format: 'esm',
   target: 'node20',
-  minify: false,
+  // Whitespace and syntax only: identifiers keep their names, so a stack trace stays readable.
+  minifyWhitespace: true,
+  minifySyntax: true,
+  // The package's ESM build, which esbuild can tree-shake; its default Node entry is CommonJS.
+  alias: {
+    yaml: fileURLToPath(new URL('./node_modules/yaml/browser/dist/index.js', import.meta.url)),
+  },
   legalComments: 'none',
   banner: {
     js: [

@@ -3,6 +3,8 @@ import type { Io } from '../io.js';
 import { linkCommand } from './link.js';
 import { loginCommand } from './login.js';
 import { logoutCommand } from './logout.js';
+import { resourceSpecs } from './resources.js';
+import { resourceCommands } from './table.js';
 import { whoamiCommand } from './whoami.js';
 
 /** A command module registers its commands on the program. */
@@ -14,4 +16,5 @@ export const registrars: CommandRegistrar[] = [
   logoutCommand(),
   whoamiCommand(),
   linkCommand(),
+  resourceCommands(resourceSpecs),
 ];

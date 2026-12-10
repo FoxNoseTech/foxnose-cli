@@ -1,6 +1,5 @@
 import type { Command } from 'commander';
 import { resolveAuth } from '../auth/credentials.js';
-import { resolveContext } from '../config/context.js';
 import type { Io } from '../io.js';
 import { CliError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
@@ -10,7 +9,7 @@ import type { CommandRegistrar } from './index.js';
 import {
   oauthClient,
   openCredentialStore,
-  warnTo,
+  resolveCommandContext,
   withGuardedFetch,
   type SessionCommandDeps,
 } from './shared.js';
@@ -88,15 +87,7 @@ export async function runWhoami(
   deps: SessionCommandDeps = {},
 ): Promise<void> {
   const json = wantsJson({ json: flags.json }, io.env);
-  const resolved0 = resolveContext({ apiUrl: flags.apiUrl, org: flags.org }, io.env, {
-    cwd: deps.cwd,
-    warn: warnTo(io),
-  });
-  // Never act on a profile of another organization than the one asked for.
-  const ctx =
-    resolved0.profile && resolved0.org && resolved0.profile.org !== resolved0.org
-      ? { ...resolved0, profileId: undefined, profile: undefined }
-      : resolved0;
+  const ctx = resolveCommandContext({ apiUrl: flags.apiUrl, org: flags.org }, io, deps);
   const store = openCredentialStore(io, deps);
 
   await withGuardedFetch(ctx.apiUrl, deps, async (fetchImpl) => {

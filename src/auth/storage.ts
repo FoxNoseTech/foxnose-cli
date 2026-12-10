@@ -1,18 +1,12 @@
 import { join } from 'node:path';
+import type { StoredTokens } from '../sdk/types.js';
 import { readConfig } from '../config/store.js';
 import { readJsonFile, updateJsonFile } from '../config/files.js';
 import { configDir } from '../config/paths.js';
 
 export type StoreKind = 'keychain' | 'file';
 
-export interface StoredTokens {
-  accessToken: string;
-  refreshToken: string;
-  /** Epoch milliseconds. */
-  accessExpiresAt: number;
-  /** Set while a refresh is in flight or its outcome is unknown. */
-  refreshing?: { startedAt: number; refreshTokenHash: string };
-}
+export type { StoredTokens };
 
 export interface CredentialStore {
   get(id: string): Promise<StoredTokens | null>;

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { join } from 'node:path';
 import { fingerprint, matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
@@ -8,6 +8,17 @@ import { readConfig } from '../config/store.js';
 import { CliError } from '../output/errors.js';
 import { readJsonFile, updateJsonFile } from '../config/files.js';
 import { configDir } from '../config/paths.js';
+
+/** Removes a credentials file only when nothing is in it: another login's entry stays. */
+function removeFileIfEmpty(path: string): void {
+  try {
+    if (Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
+      rmSync(path, { force: true });
+    }
+  } catch {
+    // Unreadable or already gone: leave it alone.
+  }
+}
 
 export type StoreKind = 'keychain' | 'file';
 
@@ -277,7 +288,7 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
             try {
               if (priorFile) await file.set(id, priorFile);
               else await file.delete(id);
-              if (!fileExisted) rmSync(filePath(), { force: true });
+              if (!fileExisted) removeFileIfEmpty(filePath());
             } catch {
               throw new PartialWriteError(unreadable().message, {
                 written: true,

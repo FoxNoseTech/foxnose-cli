@@ -174,6 +174,55 @@ describe('credential store', () => {
     expect(JSON.parse(readFileSync(credsPath(), 'utf8')).a.accessToken).toBe('fxm_f');
   });
 
+  describe('undoing a migration to the file', () => {
+    /** A keychain whose entry cannot be removed; `onDelete` runs just before it fails. */
+    const stuckKeyring = (onDelete: () => void) => {
+      const fake = fakeKeyring();
+      const Entry = fake.keyring.Entry;
+      return {
+        fake,
+        stuck: {
+          Entry: class extends Entry {
+            deletePassword(): boolean {
+              onDelete();
+              throw new Error('locked');
+            }
+          },
+        } as KeyringLike,
+      };
+    };
+
+    it('removes a credentials file it created, when nothing else is in it', async () => {
+      const { fake, stuck } = stuckKeyring(() => {});
+      await openStore({ keyring: fake.keyring, warn: () => {}, env }).set('a', tokens('k'));
+      await expect(
+        openStore({ keyring: stuck, insecureStorage: true, warn: () => {}, env }).set(
+          'a',
+          tokens('f'),
+        ),
+      ).rejects.toMatchObject({ exitCode: 1 });
+      expect(existsSync(credsPath())).toBe(false);
+    });
+
+    it('keeps an entry another process wrote meanwhile, and removes only its own', async () => {
+      const { fake, stuck } = stuckKeyring(() => {
+        writeFileSync(
+          credsPath(),
+          JSON.stringify({ ...JSON.parse(readFileSync(credsPath(), 'utf8')), other: tokens('o') }),
+        );
+      });
+      await openStore({ keyring: fake.keyring, warn: () => {}, env }).set('a', tokens('k'));
+      expect(existsSync(credsPath())).toBe(false);
+      await expect(
+        openStore({ keyring: stuck, insecureStorage: true, warn: () => {}, env }).set(
+          'a',
+          tokens('f'),
+        ),
+      ).rejects.toMatchObject({ exitCode: 1 });
+      expect(JSON.parse(readFileSync(credsPath(), 'utf8'))).toEqual({ other: tokens('o') });
+    });
+  });
+
   describe('reading', () => {
     const KEYCHAIN_MSG =
       'The OS keychain could not be used; your sign-in is stored there. Try again, run foxnose login --insecure-storage, or foxnose logout --force.';

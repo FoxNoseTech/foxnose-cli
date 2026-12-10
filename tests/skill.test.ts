@@ -132,16 +132,14 @@ describe('foxnose skill install', () => {
     expect(cmd).toMatchObject({ writes: true, destructive: false });
   });
 
-  it('refuses a --dir that is a symbolic link', async () => {
+  it('follows a --dir the person names, links in its path included', async () => {
     const real = mkdtempSync(join(tmpdir(), 'foxnose-skill-real-'));
-    const link = join(dir, 'link');
-    symlinkSync(real, link);
-    for (const target of ['claude', 'codex', 'cursor']) {
-      const { code, io } = await install(['--target', target, '--dir', link]);
-      expect(code).toBe(1);
-      expect(io.err()).toContain('symbolic link');
+    symlinkSync(real, join(dir, 'link'));
+    for (const named of [join(dir, 'link'), join(dir, 'link', 'project')]) {
+      expect((await install(['--target', 'codex', '--dir', named])).code).toBe(0);
     }
-    expect(readdirSync(real)).toEqual([]);
+    expect(readFileSync(join(real, 'AGENTS.md'), 'utf8')).toContain(START);
+    expect(readFileSync(join(real, 'project', 'AGENTS.md'), 'utf8')).toContain(START);
   });
 
   it('refuses a symlinked directory on the way to the file', async () => {

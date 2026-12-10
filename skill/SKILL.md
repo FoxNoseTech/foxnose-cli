@@ -40,5 +40,5 @@ On 3, run `foxnose login --json` again. On 4, tell the person what is missing; d
 ## Find what to run
 
 - `foxnose describe --json` lists every command with its arguments, options, whether it writes and whether it is destructive. Read it before guessing a command.
-- `foxnose api <METHOD> <path>` calls a management route that has no command. It also takes `--dry-run`, and a DELETE needs `--yes`.
+- `foxnose api <METHOD> <path>` calls a management route that has no command. With a method other than `GET` it takes `--dry-run`, and a `DELETE` needs `--yes` without a terminal.
 - `foxnose export` writes the schema of an environment as YAML or JSON. Use it to read the current structure.

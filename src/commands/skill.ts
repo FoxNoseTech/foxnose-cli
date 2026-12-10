@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import skillText from '../../skill/SKILL.md';
@@ -107,10 +115,14 @@ export function runSkillInstall(flags: SkillFlags, io: Io, cwd: string = process
     io.stdout.write(render(kind, undefined));
     return;
   }
-  const root = resolve(cwd, flags.dir ?? '.');
+  // The directory the person names is theirs to choose, links in its path included (on macOS
+  // /tmp is one). What lies below it can come from a cloned repository, so no link is followed
+  // there.
+  const named = resolve(cwd, flags.dir ?? '.');
+  mkdirSync(named, { recursive: true });
+  const root = realpathSync(named);
   const parts = relativePath(kind);
-  // A symlinked directory on the way, --dir itself included, would send the write somewhere else.
-  refuseSymlink(root);
+  // A symlinked directory below the root would send the write somewhere else.
   let walk = root;
   for (const part of parts.slice(0, -1)) {
     walk = join(walk, part);
@@ -129,7 +141,7 @@ export function runSkillInstall(flags: SkillFlags, io: Io, cwd: string = process
   }
   writeAtomically(path, render(kind, existing));
   writeResult(
-    { target: kind, path },
+    { target: kind, path: join(named, ...parts) },
     { json: wantsJson({ json: flags.json }, io.env), stdout: io.stdout },
   );
 }

@@ -6,7 +6,7 @@ import { openStore } from '../src/auth/storage.js';
 import { refreshLockName } from '../src/sdk/tokenSession.js';
 import { hostname } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loginCommand, deviceLabel, type LoginDeps } from '../src/commands/login.js';
+import { loginCommand, loginDefaults, deviceLabel, type LoginDeps } from '../src/commands/login.js';
 import { readConfig, updateConfig } from '../src/config/store.js';
 import { CliError } from '../src/output/errors.js';
 import { createTokenSession } from '../src/auth/credentials.js';
@@ -1014,5 +1014,93 @@ describe('deviceLabel', () => {
     expect(deviceLabel('host\n\u0007name')).toBe('host name');
     expect(deviceLabel('x'.repeat(100))).toHaveLength(64);
     expect(deviceLabel('\u0000\u0001')).toBe('');
+  });
+});
+
+describe('loginDefaults', () => {
+  const me = (over: object) => ({
+    user: { email: 'u@example.test' },
+    organization: { key: 'org', name: 'Org' },
+    ...over,
+  });
+  const previous = (over: object) => ({
+    apiUrl: 'https://api.example.test',
+    org: 'org',
+    orgName: 'Org',
+    user: 'u',
+    level: 'admin',
+    scope: 'projects',
+    expiresAt: '',
+    storage: 'file' as const,
+    ...over,
+  });
+  const env = (key: string, project_key: string, deleted = false) => ({
+    key,
+    project_key,
+    deleted,
+  });
+
+  it('a re-login keeps a default environment the project grant still lists', () => {
+    const grant = me({
+      scope: 'projects',
+      projects: [{ key: 'p' }],
+      environments: [env('a', 'p'), env('b', 'p')],
+    });
+    expect(
+      loginDefaults(grant, undefined, previous({ defaultEnv: 'b', defaultProject: 'p' })),
+    ).toEqual({
+      defaultEnv: 'b',
+      defaultProject: 'p',
+    });
+    // no longer listed: dropped, and the one project is the default
+    expect(loginDefaults(grant, undefined, previous({ defaultEnv: 'c' }))).toEqual({
+      defaultProject: 'p',
+    });
+  });
+
+  it('a server that lists no environments for a project grant keeps the previous one', () => {
+    const grant = me({ scope: 'projects', projects: [{ key: 'p' }], environments: [] });
+    expect(
+      loginDefaults(grant, undefined, previous({ defaultEnv: 'a', defaultProject: 'p' })),
+    ).toEqual({
+      defaultEnv: 'a',
+      defaultProject: 'p',
+    });
+  });
+
+  it('deleted environments are never chosen or kept', () => {
+    const one = me({
+      scope: 'projects',
+      projects: [{ key: 'p' }, { key: 'q' }],
+      environments: [env('live', 'q'), env('gone', 'p', true)],
+    });
+    expect(loginDefaults(one, undefined, undefined)).toEqual({
+      defaultEnv: 'live',
+      defaultProject: 'q',
+    });
+    const onlyDeleted = me({
+      scope: 'environments',
+      environments: [env('gone', 'p', true)],
+    });
+    expect(loginDefaults(onlyDeleted, undefined, undefined)).toEqual({});
+    expect(
+      loginDefaults(
+        onlyDeleted,
+        undefined,
+        previous({ scope: 'environments', defaultEnv: 'gone' }),
+      ),
+    ).toEqual({});
+  });
+
+  it('--env always wins', () => {
+    const grant = me({
+      scope: 'projects',
+      projects: [{ key: 'p' }],
+      environments: [env('a', 'p')],
+    });
+    expect(loginDefaults(grant, 'z', previous({ defaultEnv: 'a' }))).toEqual({
+      defaultEnv: 'z',
+      defaultProject: 'p',
+    });
   });
 });

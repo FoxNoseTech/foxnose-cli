@@ -475,6 +475,27 @@ describe('one-time secrets', () => {
     expect(io.out()).toContain('Shown once; store it now.');
   });
 
+  it('webhooks create prints the signing secret the SDK hides, with the notice', async () => {
+    await h.seed();
+    const whsec = 'whsec_only_shown_once_value';
+    h.answer(() => ({ status: 201, body: { id: 'w1', url: 'https://x.test/h', secret: whsec } }));
+    const json = await h.run([
+      'webhooks',
+      'create',
+      '--data',
+      '{"url":"https://x.test/h"}',
+      '--json',
+    ]);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.io.out())).toMatchObject({ id: 'w1', secret: whsec });
+    const table = await h.run(['webhooks', 'create', '--data', '{"url":"https://x.test/h"}']);
+    expect(table.io.out()).toContain(whsec);
+    expect(table.io.out()).toContain('Shown once; store it now.');
+    h.answer(() => ({ status: 200, body: { id: 'w1', secret: whsec } }));
+    const got = await h.run(['webhooks', 'get', 'w1', '--json']);
+    expect(got.io.out()).not.toContain(whsec);
+  });
+
   it('get and list mask a secret the server returns', async () => {
     await h.seed();
     h.answer(() => ({ status: 200, body: created }));

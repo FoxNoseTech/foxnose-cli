@@ -330,17 +330,24 @@ export const resourceSpecs: ResourceSpec[] = [
   resource(
     'webhooks',
     'env',
-    crud(
-      {
-        list: (c) => c.listWebhookEndpoints(),
-        get: (c, _x, k) => c.getWebhookEndpoint(first(k)),
-        create: (c, _x, _k, body) =>
-          c.createWebhookEndpoint(body as unknown as WebhookEndpointCreateRequest),
-        update: (c, _x, k, body) =>
-          c.updateWebhookEndpoint(first(k), body as WebhookEndpointUpdateRequest),
-        remove: (c, _x, k) => c.deleteWebhookEndpoint(first(k)),
-      },
-      'id',
+    withSecret(
+      crud(
+        {
+          list: (c) => c.listWebhookEndpoints(),
+          get: (c, _x, k) => c.getWebhookEndpoint(first(k)),
+          create: async (c, _x, _k, body) => {
+            const created = await c.createWebhookEndpoint(
+              body as unknown as WebhookEndpointCreateRequest,
+            );
+            // The SDK keeps the signing secret out of enumeration; this is the one time it is shown.
+            return { ...created, secret: created.secret };
+          },
+          update: (c, _x, k, body) =>
+            c.updateWebhookEndpoint(first(k), body as WebhookEndpointUpdateRequest),
+          remove: (c, _x, k) => c.deleteWebhookEndpoint(first(k)),
+        },
+        'id',
+      ),
     ),
     ['id', 'url', 'status', 'event_types'],
     ['foxnose webhooks list'],

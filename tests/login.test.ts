@@ -1,6 +1,6 @@
 import { createConnection } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openStore } from '../src/auth/storage.js';
 import { refreshLockName } from '../src/sdk/tokenSession.js';
@@ -876,6 +876,73 @@ describe('a login that stalls right after its credentials were written', () => {
     expect(rival.done).toBe(true);
     expect(code).toBe(1);
     await expectReplacementSurvives();
+  });
+});
+
+describe('--insecure-storage over a keychain profile whose old entry cannot be removed', () => {
+  async function setup(onDelete: () => void) {
+    const fake = fakeKeyring();
+    const kcStore = openStore({ keyring: fake.keyring, warn: () => {}, env: h.env });
+    const old = h.core.issue();
+    await kcStore.set(h.id, {
+      accessToken: old.accessToken,
+      refreshToken: old.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    await h.seed({ profile: { storage: 'keychain' } });
+    await h.store.deleteFrom('file', h.id);
+    rmSync(join(h.dir, 'credentials.json'), { force: true });
+    const Entry = fake.keyring.Entry;
+    const stuck = {
+      Entry: class extends Entry {
+        deletePassword(): boolean {
+          onDelete();
+          throw new Error('locked');
+        }
+      },
+    };
+    return { fake, old, stuck };
+  }
+
+  it('undoes the file write: both backends and config are as before, the new grant is revoked', async () => {
+    const { fake, stuck } = await setup(() => {});
+    const before = { keychain: [...fake.data.entries()], config: h.file('config.json') };
+    const { code } = await login(
+      async (u) => void (await approve(u)),
+      ['--insecure-storage'],
+      { keyring: stuck },
+      {},
+      false,
+    );
+    expect(code).toBe(1);
+    expect([...fake.data.entries()]).toEqual(before.keychain);
+    expect(existsSync(join(h.dir, 'credentials.json'))).toBe(false);
+    expect(h.file('config.json')).toBe(before.config);
+    expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
+  });
+
+  it('when the undo fails too, the rollback still goes by the partial receipt', async () => {
+    // The undo cannot work on a credentials file that has turned into a directory.
+    const { stuck } = await setup(() => {
+      rmSync(join(h.dir, 'credentials.json'), { force: true });
+      mkdirSync(join(h.dir, 'credentials.json'));
+    });
+    {
+      try {
+        const { code, io } = await login(
+          async (u) => void (await approve(u)),
+          ['--insecure-storage'],
+          { keyring: stuck },
+          {},
+          false,
+        );
+        expect(code).toBe(1);
+        expect(errorOf(io).error.message).toContain('could not be restored');
+        expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
+      } finally {
+        rmSync(join(h.dir, 'credentials.json'), { recursive: true, force: true });
+      }
+    }
   });
 });
 

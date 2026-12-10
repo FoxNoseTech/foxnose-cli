@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { join } from 'node:path';
 import { fingerprint, matchesEntry, type ExpectedEntry, type StoredTokens } from '../sdk/types.js';
@@ -20,6 +20,17 @@ export interface WriteReceipt {
   backend: StoreKind | null;
   /** The fingerprint of exactly what was written. */
   fingerprint: ExpectedEntry;
+}
+
+/** A write that failed half-way and could not be undone: the receipt says what is left. */
+export class PartialWriteError extends CliError {
+  constructor(
+    message: string,
+    readonly receipt: WriteReceipt,
+  ) {
+    super(message, { exitCode: 1, code: 'keychain_unavailable' });
+    this.name = 'PartialWriteError';
+  }
 }
 
 export interface CredentialStore {
@@ -249,6 +260,8 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
         // An explicit choice of the file: move the entry, and make sure no copy stays behind.
         // A keychain that cannot be reached cannot be cleaned, and must not trap the user: the
         // file is written and the old entry, if any, is left for a later logout to remove.
+        const priorFile = await file.get(id).catch(() => null);
+        const fileExisted = existsSync(filePath());
         await file.set(id, tokens);
         if (inKeychain === 'unknown' && recordedStore(id) === 'keychain') {
           opts.warn(
@@ -259,6 +272,19 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
           try {
             (await entry(id)).deletePassword();
           } catch {
+            // The old entry stays where it is, so the file must go back to what it was: a
+            // failed write changes nothing. If even that fails, say what is left behind.
+            try {
+              if (priorFile) await file.set(id, priorFile);
+              else await file.delete(id);
+              if (!fileExisted) rmSync(filePath(), { force: true });
+            } catch {
+              throw new PartialWriteError(unreadable().message, {
+                written: true,
+                backend: 'file',
+                fingerprint: fingerprint(tokens),
+              });
+            }
             throw unreadable();
           }
         }
@@ -333,7 +359,17 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
             await store.delete(id);
             return { written: true, backend: null, fingerprint: 'absent' };
           }
-          await store.set(id, next);
+          try {
+            await store.set(id, next);
+          } catch (err) {
+            if (err instanceof PartialWriteError) {
+              throw new PartialWriteError(err.message, {
+                ...err.receipt,
+                fingerprint: fingerprint(next),
+              });
+            }
+            throw err;
+          }
           let backend: StoreKind = 'keychain';
           try {
             const inFile = await file.get(id);

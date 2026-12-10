@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import type { Command } from 'commander';
 import { startLoopback } from '../auth/loopback.js';
 import { newState, pkcePair } from '../auth/pkce.js';
-import type { CredentialStore, StoreKind, WriteReceipt } from '../auth/storage.js';
+import {
+  PartialWriteError,
+  type CredentialStore,
+  type StoreKind,
+  type WriteReceipt,
+} from '../auth/storage.js';
 import { resolveContext } from '../config/context.js';
 import {
   profileId,
@@ -281,7 +286,13 @@ async function saveLogin(a: SaveArgs): Promise<void> {
         code: 'lock_lost',
       });
     if (!a.held.stillHeld()) throw lockLost();
-    receipt = await a.store.writeIfMatches(a.id, fingerprint(old.tokens), a.stored);
+    try {
+      receipt = await a.store.writeIfMatches(a.id, fingerprint(old.tokens), a.stored);
+    } catch (err) {
+      // A write that failed half-way and could not be undone says what it left behind.
+      if (err instanceof PartialWriteError) receipt = err.receipt;
+      throw err;
+    }
     if (!receipt.written || !receipt.backend) {
       receipt = undefined;
       throw lockLost();

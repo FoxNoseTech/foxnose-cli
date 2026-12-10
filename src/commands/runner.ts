@@ -6,7 +6,7 @@ import { CliError, EXIT, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { collect } from '../sdk/paginate.js';
 import { withAuthRetry } from '../sdk/tokenSession.js';
-import { confirm, isInteractive, readBody } from '../util/input.js';
+import { confirmDestructive, readBody } from '../util/input.js';
 import {
   openCredentialStore,
   resolveCommandContext,
@@ -148,18 +148,12 @@ export async function runResource(
     body = await readBody(flags.data, { readStdin: io.stdin.readAll, cwd: deps.cwd });
   }
 
-  // A dry run changes nothing, so it asks nothing.
-  if (verb.destructive && !dryRun) {
-    if (isInteractive(io, flags.yes === true)) {
-      const target = positional[positional.length - 1];
-      if (!(await confirm(io, `${name} ${spec.name} ${target}?`))) {
-        throw new CliError('Cancelled', { exitCode: EXIT.error, code: 'cancelled' });
-      }
-    } else if (flags.yes !== true) {
-      throw usageError(
-        `${spec.name} ${name} is destructive and cannot ask for confirmation here; pass --yes`,
-      );
-    }
+  if (verb.destructive) {
+    await confirmDestructive(
+      io,
+      `${spec.name} ${name} ${positional[positional.length - 1] ?? ''}`.trim(),
+      flags.yes === true,
+    );
   }
 
   await withManagementClient(

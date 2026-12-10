@@ -145,4 +145,51 @@ describe('foxnose api', () => {
     const { io } = await h.run(['api', '--help']);
     expect(io.out()).toContain('keys create');
   });
+
+  describe('DELETE', () => {
+    it('without --yes and without a terminal exits 2 and sends nothing', async () => {
+      await h.seed();
+      const { code, io } = await h.run(['api', 'DELETE', '/v1/dev/locales/de/']);
+      expect(code).toBe(2);
+      expect(errorOf(io).error.message).toContain('--yes');
+      expect(h.core.seen).toHaveLength(0);
+      const dry = await h.run(['api', 'DELETE', '/v1/dev/locales/de/', '--dry-run']);
+      expect(dry.code).toBe(2);
+      expect(h.core.seen).toHaveLength(0);
+    });
+
+    it('with --yes sends it', async () => {
+      await h.seed();
+      h.answer(() => ({ status: 204 }));
+      const { code } = await h.run(['api', 'DELETE', '/v1/dev/locales/de/', '--yes']);
+      expect(code).toBe(0);
+      expect(h.mgmtSeen().map((r) => r.method)).toEqual(['DELETE']);
+    });
+
+    it('CI never prompts, and a terminal asks', async () => {
+      await h.seed();
+      h.answer(() => ({ status: 204 }));
+      const ci = await h.run(['api', 'DELETE', '/v1/dev/locales/de/'], {
+        env: { CI: '1' },
+        io: { stdin: { isTTY: true, readLine: async () => 'y' } },
+      });
+      expect(ci.code).toBe(2);
+      const no = await h.run(['api', 'DELETE', '/v1/dev/locales/de/'], {
+        io: { stdin: { isTTY: true, readLine: async () => 'n' } },
+      });
+      expect(no.code).toBe(1);
+      expect(h.mgmtSeen()).toHaveLength(0);
+      const yes = await h.run(['api', 'DELETE', '/v1/dev/locales/de/'], {
+        io: { stdin: { isTTY: true, readLine: async () => 'yes' } },
+      });
+      expect(yes.code).toBe(0);
+      expect(h.mgmtSeen()).toHaveLength(1);
+    });
+
+    it('other methods need no confirmation', async () => {
+      await h.seed();
+      h.answer(() => ({ status: 200, body: {} }));
+      expect((await h.run(['api', 'PUT', '/v1/dev/locales/de/', '--data', '{}'])).code).toBe(0);
+    });
+  });
 });

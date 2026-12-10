@@ -206,9 +206,12 @@ describe('destructive commands', () => {
     expect(h.mgmtSeen()).toHaveLength(1);
   });
 
-  it('a dry run asks nothing', async () => {
+  it('a dry run follows the same rule: --yes without a terminal', async () => {
     await h.seed();
-    const { code } = await h.run(['locales', 'delete', 'de', '--dry-run', '--json']);
+    const refused = await h.run(['locales', 'delete', 'de', '--dry-run', '--json']);
+    expect(refused.code).toBe(2);
+    expect(h.mgmtSeen()).toHaveLength(0);
+    const { code } = await h.run(['locales', 'delete', 'de', '--dry-run', '--yes', '--json']);
     expect(code).toBe(0);
     expect(h.mgmtSeen()).toHaveLength(0);
   });

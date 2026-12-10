@@ -2,7 +2,7 @@ import type { Command } from 'commander';
 import type { Io } from '../io.js';
 import { EXIT, CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
-import { readBody } from '../util/input.js';
+import { confirmDestructive, readBody } from '../util/input.js';
 import type { CommandRegistrar } from './index.js';
 import { DRY_RUN_NOTE, withManagementClient } from './runner.js';
 import { resolveCommandContext, type SessionCommandDeps } from './shared.js';
@@ -53,6 +53,7 @@ interface ApiFlags {
   data?: string;
   query: string[];
   dryRun?: boolean;
+  yes?: boolean;
   org?: string;
   apiUrl?: string;
   json?: boolean;
@@ -78,6 +79,9 @@ export async function runApi(
     flags.data === undefined
       ? undefined
       : await readBody(flags.data, { readStdin: io.stdin.readAll, cwd: deps.cwd });
+  if (method === 'DELETE') {
+    await confirmDestructive(io, `api DELETE ${path}`, flags.yes === true);
+  }
   const json = wantsJson(flags, io.env);
   const ctx = resolveCommandContext({ org: flags.org, apiUrl: flags.apiUrl }, io, deps);
   // The URL is built the way the transport builds it: it must still be on the API origin.
@@ -123,6 +127,7 @@ export function apiCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
         (v, all: string[]) => [...all, v],
         [],
       )
+      .option('--yes', 'do not ask for confirmation of a DELETE')
       .option('--dry-run', 'show a write without sending it')
       .option('--org <key>', 'organization')
       .option('--api-url <url>', 'API origin')

@@ -64,3 +64,18 @@ export async function confirm(io: Io, question: string): Promise<boolean> {
   const answer = await io.stdin.readLine(`${question} [y/N] `);
   return /^y(es)?$/i.test(answer.trim());
 }
+
+/**
+ * The rule for a destructive command: with `--yes` it goes ahead; on a terminal it asks;
+ * anywhere it cannot ask (stdin is not a terminal, or `CI` is set) it is a usage error.
+ * `what` names the command, for example "locales delete de".
+ */
+export async function confirmDestructive(io: Io, what: string, yes: boolean): Promise<void> {
+  if (isInteractive(io, yes)) {
+    if (!(await confirm(io, `${what}?`))) {
+      throw new CliError('Cancelled', { exitCode: EXIT.error, code: 'cancelled' });
+    }
+  } else if (!yes) {
+    throw usageError(`${what} is destructive and cannot ask for confirmation here; pass --yes`);
+  }
+}

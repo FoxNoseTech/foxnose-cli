@@ -50,6 +50,9 @@ export interface ResourceSpec {
   examples: string[];
 }
 
+export const PENDING_HELP =
+  '\nWhen the API accepts the deletion and finishes it later (202), the result has "pending": true and the resource can still be read until it is gone.';
+
 const PHRASES: Record<string, string> = {
   list: 'list',
   get: 'show',
@@ -103,7 +106,10 @@ export function resourceCommands(
         if (verb.body)
           sub.option('--data <data>', 'request body: JSON or YAML, @file, or @- for stdin');
         if (name === 'list') sub.option('--limit <n>', 'most items to return', '1000');
-        if (verb.destructive) sub.option('--yes', 'do not ask for confirmation');
+        if (verb.destructive) {
+          sub.option('--yes', 'do not ask for confirmation');
+          sub.addHelpText('after', PENDING_HELP);
+        }
         if (verb.writes) sub.option('--dry-run', 'show the requests without sending them');
         for (const flag of verb.extraFlags ?? []) {
           const [decl, ...description] = flag.split('  ');

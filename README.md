@@ -45,6 +45,8 @@ The target of a command comes from flags, then `FOXNOSE_ORG`, `FOXNOSE_PROJECT` 
 
 Resource commands that write, and `api` with a method other than `GET`, take `--dry-run`, which prints the request without sending it. Resource commands that delete or remove, and `api DELETE`, ask for confirmation, or take `--yes` where there is no terminal.
 
+Some deletes finish in the background: when the API answers 202 Accepted, a delete prints `{"deleted": "<key>", "pending": true}`, and the resource can still be read until it is gone. `foxnose api` prints the status of an empty answer, with `"pending": true` on 202.
+
 ## Output and exit codes
 
 Without `--json`, resource commands print a table. With `--json`, a command prints one JSON document, and errors go to stderr as JSON. `login --json` prints NDJSON.

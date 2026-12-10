@@ -172,18 +172,47 @@ describe('credential store', () => {
     const KEYCHAIN_MSG =
       'The OS keychain could not be read; your sign-in is stored there. Try again, or run foxnose login --insecure-storage.';
 
-    it('a keychain read error is not "not logged in"', async () => {
+    const record = (id: string) =>
+      updateConfig(
+        (c) => ({
+          ...c,
+          profiles: {
+            [id]: {
+              apiUrl: 'https://x.test',
+              org: 'o',
+              orgName: 'O',
+              user: 'u',
+              level: 'org',
+              scope: 's',
+              expiresAt: 'x',
+              storage: 'keychain',
+            },
+          },
+        }),
+        env,
+      );
+
+    it('a keychain read error for a profile not recorded as keychain reads as null', async () => {
+      const { keyring, controls } = fakeKeyring();
+      controls.failGet = true;
+      expect(await openStore({ keyring, warn: () => {}, env }).get('unrecorded')).toBeNull();
+    });
+
+    it('a keychain read error for a keychain profile is not "not logged in"', async () => {
       const { keyring, controls } = fakeKeyring();
       const store = openStore({ keyring, warn: () => {}, env });
-      await store.set('a', tokens('1'));
+      const id = profileId('https://x.test', 'o');
+      await store.set(id, tokens('1'));
+      await record(id);
+      const a = id;
       controls.failGet = true;
-      await expect(store.get('a')).rejects.toMatchObject({
+      await expect(store.get(a)).rejects.toMatchObject({
         exitCode: 1,
         code: 'keychain_unavailable',
         message: KEYCHAIN_MSG,
       });
       controls.failGet = false;
-      expect((await store.get('a'))?.accessToken).toBe('fxm_1');
+      expect((await store.get(a))?.accessToken).toBe('fxm_1');
     });
 
     it('a file entry is still found when the keychain cannot be read', async () => {

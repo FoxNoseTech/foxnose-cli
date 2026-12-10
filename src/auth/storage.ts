@@ -174,13 +174,9 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
           keychainError = err;
         }
       }
-      // The keychain could not be read and the file has nothing: the login may be there.
-      if (
-        keychainError !== undefined &&
-        !(keychainError instanceof KeychainModuleMissing && recorded !== 'keychain')
-      ) {
-        throw unreadable();
-      }
+      // The keychain could not be read and the file has nothing. Only a profile recorded as
+      // stored in the keychain can have a login there; for any other, nothing is signed in.
+      if (keychainError !== undefined && recorded === 'keychain') throw unreadable();
       return null;
     },
 

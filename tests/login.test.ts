@@ -1181,6 +1181,27 @@ describe('the signed-in redirect', () => {
     expect(answer.body).toContain('Sign-in failed');
   });
 
+  it('the sign-in timeout stops once the code has arrived', async () => {
+    const loopback = await startLoopback({
+      state: 's',
+      issuer: 'https://api.foxnose.net',
+      timeoutMs: 50,
+      signedInUrl: 'https://app.foxnose.net/cli/signed-in',
+    });
+    const answer = rawRequest(loopback.redirectUri, {
+      query: [
+        ['code', 'c'],
+        ['state', 's'],
+        ['iss', 'https://api.foxnose.net'],
+      ],
+    });
+    await loopback.result;
+    await new Promise((r) => setTimeout(r, 150)); // a slow exchange, past the timeout
+    loopback.finish('signed-in');
+    await loopback.close();
+    expect((await answer).status).toBe(302);
+  });
+
   it('closing without an outcome answers failed, and only the first outcome counts', async () => {
     expect((await deliver('https://app.foxnose.net/cli/signed-in')).body).toContain(
       'Sign-in failed',

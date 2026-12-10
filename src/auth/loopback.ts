@@ -26,6 +26,7 @@ export interface Loopback {
   close(): Promise<void>;
 }
 
+const FLUSH_WAIT_MS = 2000;
 const SIGNED_IN = 'Signed in to FoxNose CLI. You can return to your terminal and close this tab.';
 const FAILED = 'Sign-in failed. Your terminal says why. You can close this tab.';
 
@@ -100,10 +101,16 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   // The browser's request that delivered the code, answered once the login has ended.
   let held: ServerResponse | undefined;
   let finished = false;
+  // Settles once the held response has gone out (or its connection is gone).
+  let flushed: Promise<void> = Promise.resolve();
   const finish = (outcome: LoginOutcome): void => {
     if (finished || !held) return;
     finished = true;
     const res = held;
+    flushed = new Promise<void>((resolve) => {
+      res.once('finish', resolve);
+      res.once('close', resolve);
+    });
     if (outcome === 'signed-in' && opts.signedInUrl) {
       // the URL carries nothing of the sign-in; no-referrer keeps the callback URL from it
       res.writeHead(302, { ...HEADERS, location: opts.signedInUrl });
@@ -165,6 +172,8 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
             }),
       );
     }
+    // The sign-in timeout covers the wait for the browser; from here the login has its own.
+    clearTimeout(timer);
     held = res;
     settle({ code: codes[0] as string });
   });
@@ -187,11 +196,20 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
     closed = true;
     clearTimeout(timer);
     finish('failed');
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      // Let a response that is being written finish, then drop idle connections.
-      setImmediate(() => server.closeAllConnections());
-    });
+    const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
+    // Let the held response reach the browser before any connection is dropped; a browser that
+    // stopped reading gets a bounded wait.
+    let giveUp: NodeJS.Timeout | undefined;
+    await Promise.race([
+      flushed,
+      new Promise<void>((resolve) => {
+        giveUp = setTimeout(resolve, FLUSH_WAIT_MS);
+        giveUp.unref();
+      }),
+    ]);
+    clearTimeout(giveUp);
+    server.closeAllConnections();
+    await stopped;
   };
   const timer = setTimeout(() => {
     settle(new CliError('Sign-in timed out', { exitCode: 1, code: 'timeout' }));

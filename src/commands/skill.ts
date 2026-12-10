@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { Command } from 'commander';
@@ -50,12 +51,19 @@ function render(target: Target, existing: string | undefined): string {
     return `---\ndescription: ${DESCRIPTION}\nalwaysApply: false\n---\n\n${skillBody()}`;
   }
   if (existing === undefined || existing.trim() === '') return block();
+  const starts = existing.split(START).length - 1;
+  const ends = existing.split(END).length - 1;
+  if (starts === 0 && ends === 0) return `${existing.trimEnd()}\n\n${block()}`;
   const start = existing.indexOf(START);
-  const end = start === -1 ? -1 : existing.indexOf(END, start);
-  if (start !== -1 && end !== -1) {
-    return existing.slice(0, start) + block().trimEnd() + existing.slice(end + END.length);
+  const end = existing.indexOf(END);
+  if (starts !== 1 || ends !== 1 || end < start) {
+    // Guessing which markers belong together could replace text that is not ours.
+    throw new CliError(
+      `AGENTS.md has unmatched foxnose markers; keep one ${START} ... ${END} pair or remove both, then run foxnose skill install again`,
+      { exitCode: 1, code: 'malformed_markers' },
+    );
   }
-  return `${existing.trimEnd()}\n\n${block()}`;
+  return existing.slice(0, start) + block().trimEnd() + existing.slice(end + END.length);
 }
 
 function refuseSymlink(path: string): void {
@@ -75,7 +83,7 @@ function refuseSymlink(path: string): void {
 }
 
 function writeAtomically(path: string, text: string): void {
-  const temp = join(dirname(path), `.foxnose.${process.pid}.tmp`);
+  const temp = join(dirname(path), `.foxnose.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   try {
     writeFileSync(temp, text, { flag: 'wx' });
     renameSync(temp, path);
@@ -101,7 +109,8 @@ export function runSkillInstall(flags: SkillFlags, io: Io, cwd: string = process
   }
   const root = resolve(cwd, flags.dir ?? '.');
   const parts = relativePath(kind);
-  // A symlinked directory on the way would send the write somewhere else.
+  // A symlinked directory on the way, --dir itself included, would send the write somewhere else.
+  refuseSymlink(root);
   let walk = root;
   for (const part of parts.slice(0, -1)) {
     walk = join(walk, part);

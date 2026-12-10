@@ -43,11 +43,11 @@ The target of a command comes from flags, then `FOXNOSE_ORG`, `FOXNOSE_PROJECT` 
 - `describe`: every command, as JSON.
 - `skill install`: agent instructions.
 
-Commands that write take `--dry-run`, which prints the request without sending it. A command that deletes asks for confirmation, or takes `--yes` where there is no terminal.
+Resource commands that write, and `api` with a method other than `GET`, take `--dry-run`, which prints the request without sending it. Resource commands that delete or remove, and `api DELETE`, ask for confirmation, or take `--yes` where there is no terminal.
 
 ## Output and exit codes
 
-Without `--json`, output is a table. With `--json`, a command prints one JSON document, and errors go to stderr as JSON. `login --json` prints NDJSON.
+Without `--json`, resource commands print a table. With `--json`, a command prints one JSON document, and errors go to stderr as JSON. `login --json` prints NDJSON.
 
 | Code | Meaning                            |
 | ---- | ---------------------------------- |

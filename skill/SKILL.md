@@ -10,14 +10,15 @@ Use the `foxnose` command to read and change a FoxNose project.
 ## Set up
 
 1. Install once: `npm i -g @foxnose/cli`. Use `npx -y @foxnose/cli@<version>` only for a one-off run.
-2. Sign in: run `foxnose login --json`. It prints one NDJSON line with the sign-in URL. Give that URL to the person, ask them to open it and approve, and wait for the command to finish.
+2. Sign in: run `foxnose login --json`. It prints NDJSON: first a line with the sign-in URL, then, once the person approves, a line with the result. Give that URL to the person, ask them to open it and approve, and wait for the command to finish.
 3. Link the directory: `foxnose link --org <org> --project <project> --env <env>`. This writes `.foxnose/config.json`.
 
 ## Rules
 
 - Always pass `--json` and parse its output.
-- Before any command that writes, run it with `--dry-run` first. Show the person what would be sent, and run it for real only after they agree.
-- A destructive command needs `--yes`. Pass `--yes` only after the person has explicitly said to go ahead with that exact change.
+- Resource commands that write, and `api` with a method other than `GET`, take `--dry-run`. Run them with `--dry-run` first, show the person what would be sent, and run them for real only after they agree.
+- Resource commands that delete or remove, and `api DELETE`, need `--yes` without a terminal. Pass `--yes` only after the person has explicitly said to go ahead with that exact change.
+- Run `logout` only when the person asks for it: it revokes the sign-in.
 - Never print or store keys, tokens or secrets in files you create.
 
 ## Exit codes

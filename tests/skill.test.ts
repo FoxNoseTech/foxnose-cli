@@ -131,4 +131,58 @@ describe('foxnose skill install', () => {
     );
     expect(cmd).toMatchObject({ writes: true, destructive: false });
   });
+
+  it('refuses a --dir that is a symbolic link', async () => {
+    const real = mkdtempSync(join(tmpdir(), 'foxnose-skill-real-'));
+    const link = join(dir, 'link');
+    symlinkSync(real, link);
+    for (const target of ['claude', 'codex', 'cursor']) {
+      const { code, io } = await install(['--target', target, '--dir', link]);
+      expect(code).toBe(1);
+      expect(io.err()).toContain('symbolic link');
+    }
+    expect(readdirSync(real)).toEqual([]);
+  });
+
+  it('refuses a symlinked directory on the way to the file', async () => {
+    const real = mkdtempSync(join(tmpdir(), 'foxnose-skill-real-'));
+    symlinkSync(real, join(dir, '.cursor'));
+    expect((await install(['--target', 'cursor', '--dir', dir])).code).toBe(1);
+    expect(readdirSync(real)).toEqual([]);
+  });
+
+  it.each([
+    ['a start marker without an end', `keep me\n${START}\nold\n`],
+    ['an end marker without a start', `keep me\n${END}\n`],
+    ['two blocks', `${START}\na\n${END}\nkeep me\n${START}\nb\n${END}\n`],
+    ['the end before the start', `${END}\nkeep me\n${START}\n`],
+  ])('refuses an AGENTS.md with %s and leaves it as it was', async (_name, text) => {
+    writeFileSync(join(dir, 'AGENTS.md'), text);
+    const { code, io } = await install(['--target', 'codex', '--dir', dir]);
+    expect(code).toBe(1);
+    expect(io.err()).toContain('unmatched foxnose markers');
+    expect(readFileSync(join(dir, 'AGENTS.md'), 'utf8')).toBe(text);
+  });
+
+  it('is not blocked by a temporary file a crashed install left behind', async () => {
+    writeFileSync(join(dir, `.foxnose.${process.pid}.tmp`), 'stale');
+    expect((await install(['--target', 'codex', '--dir', dir])).code).toBe(0);
+    expect(
+      readdirSync(dir).filter((f) => f.endsWith('.tmp') && f !== `.foxnose.${process.pid}.tmp`),
+    ).toEqual([]);
+  });
+
+  it.each(['claude', 'cursor', 'codex'])(
+    'installs %s twice with the same result',
+    async (target) => {
+      expect((await install(['--target', target, '--dir', dir])).code).toBe(0);
+      const files = () =>
+        readdirSync(dir, { recursive: true, withFileTypes: true })
+          .filter((e) => e.isFile())
+          .map((e) => readFileSync(join(e.parentPath, e.name), 'utf8'));
+      const first = files();
+      expect((await install(['--target', target, '--dir', dir])).code).toBe(0);
+      expect(files()).toEqual(first);
+    },
+  );
 });

@@ -59,7 +59,7 @@ Without `--json`, output is a table. With `--json`, a command prints one JSON do
 | 5    | not found                          |
 | 6    | conflict                           |
 | 7    | rate, plan or spend limit          |
-| 8    | reserved for plan `--exit-code`    |
+| 8    | reserved                           |
 
 ## Describe
 

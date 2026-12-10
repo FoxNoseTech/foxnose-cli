@@ -32,7 +32,7 @@ Use the `foxnose` command to read and change a FoxNose project.
 | 5    | not found                          |
 | 6    | conflict                           |
 | 7    | rate, plan or spend limit          |
-| 8    | reserved for plan `--exit-code`    |
+| 8    | reserved                           |
 
 On 3, run `foxnose login --json` again. On 4, tell the person what is missing; do not retry.
 

@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { normalizeOrigin } from '../src/config/paths.js';
 import { requireEnv, resolveContext } from '../src/config/context.js';
 import {
   profileId,
@@ -39,6 +40,34 @@ const link = (obj: object) => {
   mkdirSync(join(dir, '.foxnose'), { recursive: true });
   writeFileSync(join(dir, '.foxnose', 'config.json'), JSON.stringify(obj));
 };
+
+describe('an organization that was asked for but has no profile', () => {
+  const base = () => ({ cwd: dir, config: config() });
+
+  it('never falls back to the default profile (flag)', () => {
+    const ctx = resolveContext({ org: 'typo' }, {}, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.profile).toBeUndefined();
+    expect(ctx).toMatchObject({ org: 'typo', project: undefined, env: undefined });
+  });
+
+  it('never falls back to the default profile (FOXNOSE_ORG)', () => {
+    const ctx = resolveContext({}, { FOXNOSE_ORG: 'typo' }, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.org).toBe('typo');
+  });
+
+  it('never falls back to the default profile (link file)', () => {
+    link({ org: 'typo' });
+    const ctx = resolveContext({}, {}, base());
+    expect(ctx.profileId).toBeUndefined();
+    expect(ctx.org).toBe('typo');
+  });
+
+  it('still selects an existing profile by name', () => {
+    expect(resolveContext({ org: 'org1' }, {}, base()).profileId).toBe(profileId(API, 'org1'));
+  });
+});
 
 describe('resolveContext', () => {
   it('resolves org, project and env in order: flags, env vars, link file, profile', () => {
@@ -106,8 +135,26 @@ describe('resolveContext', () => {
 
 describe('profileId', () => {
   it('keys by origin, so http and https differ and paths are dropped', () => {
-    expect(profileId('http://x.test', 'o')).not.toBe(profileId('https://x.test', 'o'));
+    expect(profileId('http://localhost:3000', 'o')).not.toBe(
+      profileId('https://localhost:3000', 'o'),
+    );
     expect(profileId('https://x.test/some/path', 'o')).toBe('https://x.test|o');
+  });
+});
+
+describe('API origins', () => {
+  it('accepts http only for loopback hosts', () => {
+    for (const ok of [
+      'http://127.0.0.1:8000',
+      'http://localhost',
+      'http://[::1]:9',
+      'https://api.x.test',
+    ]) {
+      expect(() => normalizeOrigin(ok)).not.toThrow();
+    }
+    for (const bad of ['http://api.example.com', 'http://10.0.0.5', 'ftp://localhost']) {
+      expect(() => normalizeOrigin(bad)).toThrowError(expect.objectContaining({ exitCode: 2 }));
+    }
   });
 });
 

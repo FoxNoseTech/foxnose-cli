@@ -39,8 +39,9 @@ export function normalizeOrigin(url: string): string {
   } catch {
     throw usageError(`Not a valid API URL: ${url}`);
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw usageError(`Not a valid API URL: ${url}`);
+  const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+    throw usageError(`Not a valid API URL: ${url}. Use https, or http for a loopback host.`);
   }
   return parsed.origin;
 }

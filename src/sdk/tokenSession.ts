@@ -7,8 +7,10 @@ import {
   type TokenResponse,
 } from './oauthClient.js';
 import {
+  fingerprint,
   plainErrors,
   type ErrorFactory,
+  type LockHandle,
   type LockRunner,
   type SessionDeps,
   type StoredTokens,
@@ -66,17 +68,21 @@ export class TokenSession {
     if (stored.accessExpiresAt - this.now() > REFRESH_WINDOW_MS) {
       return (this.currentToken = stored.accessToken);
     }
-    const token = await this.lock(refreshLockName(this.profileId), () => this.locked(null));
+    const token = await this.lock(refreshLockName(this.profileId), (held) =>
+      this.locked(null, held),
+    );
     return (this.currentToken = token);
   }
 
   /** `rejected` is the access token core refused with a 401. */
   async forceRefresh(rejected: string): Promise<string> {
-    const token = await this.lock(refreshLockName(this.profileId), () => this.locked(rejected));
+    const token = await this.lock(refreshLockName(this.profileId), (held) =>
+      this.locked(rejected, held),
+    );
     return (this.currentToken = token);
   }
 
-  private async locked(rejected: string | null): Promise<string> {
+  private async locked(rejected: string | null, held: LockHandle): Promise<string> {
     const stored = await this.store.get(this.profileId);
     if (!stored) throw this.notLoggedIn();
 
@@ -93,35 +99,57 @@ export class TokenSession {
       throw this.errors.create(UNKNOWN_ADVICE, { exitCode: 3, code: 'refresh_unknown' });
     }
 
-    return this.refresh(stored);
+    return this.refresh(stored, held);
   }
 
-  private async refresh(stored: StoredTokens): Promise<string> {
+  private lockLost(): Error {
+    return this.errors.create('Another foxnose process took over; try again.', {
+      exitCode: 1,
+      code: 'lock_lost',
+    });
+  }
+
+  private assertHeld(held: LockHandle): void {
+    if (!held.stillHeld()) throw this.lockLost();
+  }
+
+  private async refresh(stored: StoredTokens, held: LockHandle): Promise<string> {
     const clean: StoredTokens = {
       accessToken: stored.accessToken,
       refreshToken: stored.refreshToken,
       accessExpiresAt: stored.accessExpiresAt,
     };
+    // A holder that stalled (a keychain prompt, a suspended process) may have lost the lock to
+    // a process that already rotated the token: stop before anything is written or sent.
+    this.assertHeld(held);
     // The marker must be durable before the request leaves: a crash after it is sent must
     // still find the marker.
-    await this.store.set(this.profileId, {
+    const marked: StoredTokens = {
       ...clean,
       refreshing: { startedAt: this.now(), refreshTokenHash: sha256Hex(stored.refreshToken) },
-    });
+    };
+    // Every write below is conditional: a process that stalled inside a write and resumed
+    // after losing the lock finds a different entry and writes nothing.
+    if (!(await this.store.compareAndSet(this.profileId, fingerprint(stored), marked))) {
+      throw this.lockLost();
+    }
+    held.touch();
+    this.assertHeld(held);
+    const ours = fingerprint(marked);
 
     let tokens: TokenResponse;
     try {
       tokens = await this.oauth.refresh(stored.refreshToken);
     } catch (err) {
       if (err instanceof RefreshRejected) {
-        await this.store.delete(this.profileId);
+        if (!(await this.store.compareAndSet(this.profileId, ours, null))) throw this.lockLost();
         throw this.errors.create('Your sign-in has expired or was revoked. Run foxnose login.', {
           exitCode: 3,
           code: 'not_authenticated',
         });
       }
       if (err instanceof RefreshNotAttempted) {
-        await this.store.set(this.profileId, clean);
+        if (!(await this.store.compareAndSet(this.profileId, ours, clean))) throw this.lockLost();
         throw this.errors.create(
           `The token refresh was refused (${err.error}). Try again shortly.`,
           {
@@ -136,14 +164,16 @@ export class TokenSession {
     }
 
     try {
-      await this.store.set(this.profileId, {
+      // If another process replaced the entry meanwhile, theirs stays and this run just uses
+      // the token it was given.
+      await this.store.compareAndSet(this.profileId, ours, {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
         accessExpiresAt: this.now() + tokens.expiresIn * 1000,
       });
     } catch {
-      // The old refresh token is consumed and the new pair was not saved: keep the marker.
-      throw this.errors.create(UNKNOWN_ADVICE, { exitCode: 1, code: 'refresh_unknown' });
+      // The old refresh token is consumed and the new pair was not saved: the marker stays, so
+      // the next run asks for a login. This run still has a working access token.
     }
     return tokens.accessToken;
   }

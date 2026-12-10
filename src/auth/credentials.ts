@@ -3,7 +3,7 @@ import { configDir } from '../config/paths.js';
 import { CliError } from '../output/errors.js';
 import { OAuthClient } from '../sdk/oauthClient.js';
 import { TokenSession } from '../sdk/tokenSession.js';
-import type { ErrorFactory } from '../sdk/types.js';
+import type { ErrorFactory, LockRunner } from '../sdk/types.js';
 import { withLock, type LockOptions } from '../util/lock.js';
 import type { CredentialStore } from './storage.js';
 
@@ -26,7 +26,7 @@ export interface SessionOptions {
 
 export function createTokenSession(opts: SessionOptions): TokenSession {
   const oauth = new OAuthClient(opts.apiUrl, opts.fetchImpl, cliErrors);
-  const lock = <T>(name: string, fn: () => Promise<T>) =>
+  const lock: LockRunner = (name, fn) =>
     withLock(name, fn, { dir: configDir(opts.env), ...opts.lockOptions });
   return new TokenSession(opts.profileId, opts.store, oauth, { lock, errors: cliErrors });
 }

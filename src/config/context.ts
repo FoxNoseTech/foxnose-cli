@@ -55,9 +55,15 @@ export function resolveContext(
   }
 
   const wantedOrg = nonEmpty(flags.org) ?? nonEmpty(env.FOXNOSE_ORG) ?? link?.org;
+  // An organization that was asked for never falls back to the default profile: a typo must
+  // not act on another organization's sign-in.
   let id: string | undefined;
-  if (wantedOrg && config.profiles[profileId(apiUrl, wantedOrg)]) id = profileId(apiUrl, wantedOrg);
-  else id = config.defaultProfiles[apiUrl];
+  if (wantedOrg) {
+    const wanted = profileId(apiUrl, wantedOrg);
+    id = config.profiles[wanted] ? wanted : undefined;
+  } else {
+    id = config.defaultProfiles[apiUrl];
+  }
   const profile = id ? config.profiles[id] : undefined;
 
   const org = wantedOrg ?? profile?.org;

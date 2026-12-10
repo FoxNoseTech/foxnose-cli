@@ -1,9 +1,12 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { realpathSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { openStore, type KeyringLike, type StoredTokens } from '../src/auth/storage.js';
+import { fingerprint } from '../src/sdk/types.js';
 import { profileId, updateConfig } from '../src/config/store.js';
 
 let dir: string;
@@ -20,6 +23,9 @@ const tokens = (n: string): StoredTokens => ({
   accessExpiresAt: 1_000,
 });
 const credsPath = () => join(dir, 'credentials.json');
+/** The keychain account of a profile: bound to the config directory as well. */
+const account = (id: string, d = dir) =>
+  `foxnose-cli/${id}|${createHash('sha256').update(realpathSync(d)).digest('hex').slice(0, 16)}`;
 
 const throwingKeyring: KeyringLike = {
   Entry: class {
@@ -50,7 +56,7 @@ describe('credential store', () => {
       ...tokens('a'),
       refreshing: { startedAt: 5, refreshTokenHash: 'h' },
     });
-    expect([...data.keys()]).toEqual(['foxnose-cli/p|o']);
+    expect([...data.keys()]).toEqual([account('p|o')]);
     expect(existsSync(credsPath())).toBe(false);
     expect(warns).toEqual([]);
   });
@@ -91,7 +97,7 @@ describe('credential store', () => {
     const warn = () => {};
     const id = profileId('https://x.test', 'o');
     // The same id with different content in each store.
-    data.set(`foxnose-cli/${id}`, JSON.stringify(tokens('k2')));
+    data.set(account(id), JSON.stringify(tokens('k2')));
     writeFileSync(credsPath(), JSON.stringify({ [id]: tokens('f2') }));
     const other = openStore({ keyring, warn, env });
     const profile = {
@@ -146,7 +152,7 @@ describe('credential store', () => {
     expect(existsSync(credsPath())).toBe(false);
     expect(warns).toEqual([]);
     controls.failSet = false;
-    expect(JSON.parse(data.get('foxnose-cli/a') as string).accessToken).toBe('fxm_1');
+    expect(JSON.parse(data.get(account('a')) as string).accessToken).toBe('fxm_1');
     expect(await store.set('a', tokens('3'))).toBe('keychain');
   });
 
@@ -170,7 +176,7 @@ describe('credential store', () => {
 
   describe('reading', () => {
     const KEYCHAIN_MSG =
-      'The OS keychain could not be read; your sign-in is stored there. Try again, or run foxnose login --insecure-storage.';
+      'The OS keychain could not be used; your sign-in is stored there. Try again, run foxnose login --insecure-storage, or foxnose logout --force.';
 
     const record = (id: string) =>
       updateConfig(
@@ -266,16 +272,34 @@ describe('credential store', () => {
       await expect(store.set(id, tokens('1'))).rejects.toMatchObject({
         code: 'keychain_unavailable',
       });
-      const insecure = openStore({ keyring: null, insecureStorage: true, warn: () => {}, env });
-      await expect(insecure.set(id, tokens('1'))).rejects.toMatchObject({
-        code: 'keychain_unavailable',
-      });
       expect(existsSync(credsPath())).toBe(false);
+    });
+
+    it('--insecure-storage writes the file when the keychain is unreachable, and warns', async () => {
+      const id = profileId('https://x.test', 'o');
+      await record(id);
+      const warns: string[] = [];
+      const insecure = openStore({
+        keyring: null,
+        insecureStorage: true,
+        warn: (m) => warns.push(m),
+        env,
+      });
+      expect(await insecure.set(id, tokens('1'))).toBe('file');
+      expect(warns.join()).toContain('not removed');
+      // Once the profile records the file, reads find it first.
+      await updateConfig(
+        (c) => ({ ...c, profiles: { [id]: { ...c.profiles[id]!, storage: 'file' } } }),
+        env,
+      );
+      expect((await openStore({ keyring: null, warn: () => {}, env }).get(id))?.accessToken).toBe(
+        'fxm_1',
+      );
     });
 
     it('an unparseable keychain entry is an error, not null', async () => {
       const { keyring, data } = fakeKeyring();
-      data.set('foxnose-cli/a', '{not json');
+      data.set(account('a'), '{not json');
       await expect(openStore({ keyring, warn: () => {}, env }).get('a')).rejects.toMatchObject({
         exitCode: 1,
       });
@@ -293,5 +317,85 @@ describe('credential store', () => {
     expect(await s1.get('one')).toEqual(tokens('1'));
     expect(await s2.get('two')).toEqual(tokens('2'));
     expect(await s2.get('three')).toEqual(tokens('3'));
+  });
+});
+
+describe('keychain accounts and deletes', () => {
+  it('two config directories never share a keychain entry', async () => {
+    const { keyring, data } = fakeKeyring();
+    const dir2 = mkdtempSync(join(tmpdir(), 'fx-store2-'));
+    try {
+      const a = openStore({ keyring, warn: () => {}, env });
+      const b = openStore({ keyring, warn: () => {}, env: { FOXNOSE_CONFIG_DIR: dir2 } });
+      await a.set('p|o', tokens('a'));
+      expect(await b.get('p|o')).toBeNull();
+      await b.set('p|o', tokens('b'));
+      expect(data.size).toBe(2);
+      expect((await a.get('p|o'))?.accessToken).toBe('fxm_a');
+      expect([...data.keys()]).toContain(account('p|o', dir2));
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it('the same directory spelled differently shares one entry', async () => {
+    const { keyring } = fakeKeyring();
+    const link = `${dir}-link`;
+    symlinkSync(dir, link);
+    try {
+      const a = openStore({ keyring, warn: () => {}, env });
+      const b = openStore({ keyring, warn: () => {}, env: { FOXNOSE_CONFIG_DIR: `${link}/` } });
+      await a.set('p|o', tokens('a'));
+      expect((await b.get('p|o'))?.accessToken).toBe('fxm_a');
+    } finally {
+      rmSync(link, { force: true });
+    }
+  });
+
+  it('compareAndSet writes only while the entry still matches', async () => {
+    const { keyring } = fakeKeyring();
+    const store = openStore({ keyring, warn: () => {}, env });
+    expect(await store.compareAndSet('a', 'absent', tokens('1'))).toBe(true);
+    expect(await store.compareAndSet('a', 'absent', tokens('2'))).toBe(false);
+    expect(await store.compareAndSet('a', fingerprint(tokens('9')), tokens('3'))).toBe(false);
+    expect((await store.get('a'))?.refreshToken).toBe('fxmr_1');
+    expect(await store.compareAndSet('a', fingerprint(tokens('1')), tokens('4'))).toBe(true);
+    // A different marker is a different entry.
+    const marked = { ...tokens('4'), refreshing: { startedAt: 1, refreshTokenHash: 'h' } };
+    expect(await store.compareAndSet('a', fingerprint(tokens('4')), marked)).toBe(true);
+    expect(await store.compareAndSet('a', fingerprint(tokens('4')), null)).toBe(false);
+    expect(await store.compareAndSet('a', fingerprint(marked), null)).toBe(true);
+    expect(await store.get('a')).toBeNull();
+  });
+
+  it('a failed keychain delete of a present entry is an error, and the file copy still goes', async () => {
+    const { keyring, data } = fakeKeyring();
+    const store = openStore({ keyring, warn: () => {}, env });
+    await store.set('a', tokens('k'));
+    await store.setIn('file', 'a', tokens('f'));
+    const Entry = keyring.Entry;
+    const failing: KeyringLike = {
+      Entry: class extends Entry {
+        deletePassword(): boolean {
+          throw new Error('locked');
+        }
+      },
+    };
+    const broken = openStore({ keyring: failing, warn: () => {}, env });
+    await expect(broken.delete('a')).rejects.toMatchObject({ code: 'keychain_unavailable' });
+    expect(data.size).toBe(1);
+    expect(await broken.getFrom('file', 'a')).toBeNull();
+  });
+
+  it('reads, writes and deletes one backend at a time', async () => {
+    const { keyring } = fakeKeyring();
+    const store = openStore({ keyring, warn: () => {}, env });
+    await store.setIn('keychain', 'a', tokens('k'));
+    await store.setIn('file', 'a', tokens('f'));
+    expect((await store.getFrom('keychain', 'a'))?.accessToken).toBe('fxm_k');
+    expect((await store.getFrom('file', 'a'))?.accessToken).toBe('fxm_f');
+    await store.deleteFrom('keychain', 'a');
+    expect(await store.getFrom('keychain', 'a')).toBeNull();
+    expect((await store.getFrom('file', 'a'))?.accessToken).toBe('fxm_f');
   });
 });

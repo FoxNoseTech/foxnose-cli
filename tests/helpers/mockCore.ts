@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -33,6 +33,16 @@ export class MockCore {
   delayMs = 0;
   redirectTo?: string;
   echoAuthorization = false;
+  /** Overrides for /oauth/me: a status, or fields merged into the default body. */
+  meStatus = 200;
+  meExtra: Record<string, unknown> = {};
+  revokeStatus = 200;
+  issuerOverride?: string;
+  onRevoke?: (token: string) => void | Promise<void>;
+  refreshDelayMs = 0;
+  codes = new Map<string, { challenge?: string; used: boolean }>();
+  /** The grants minted by authorization-code exchanges, newest last. */
+  exchanged: { grant: string; accessToken: string; refreshToken: string }[] = [];
   private grantCounter = 0;
 
   constructor() {
@@ -56,6 +66,12 @@ export class MockCore {
     this.accessTokens.set(accessToken, grant);
     this.refreshTokens.set(refreshToken, { grant, consumed: false });
     return { grant, accessToken, refreshToken };
+  }
+
+  issueCode(challenge?: string): string {
+    const code = `code_${randomBytes(12).toString('base64url')}`;
+    this.codes.set(code, { challenge, used: false });
+    return code;
   }
 
   count(path: string, form?: Partial<Record<string, string>>): number {
@@ -91,18 +107,31 @@ export class MockCore {
     if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
 
     if (path === '/.well-known/oauth-authorization-server') {
-      return json(200, { issuer: this.origin, token_endpoint: `${this.origin}/oauth/token` });
+      return json(200, {
+        issuer: this.issuerOverride ?? this.origin,
+        token_endpoint: `${this.origin}/oauth/token`,
+      });
     }
     if (path === '/oauth/me') {
       const grant = this.accessTokens.get((authorization ?? '').replace(/^Bearer /, ''));
       if (!grant || this.revokedGrants.has(grant)) return json(401, { detail: 'no' });
+      if (this.meStatus !== 200) return json(this.meStatus, { detail: 'no' });
       return json(200, {
         user: { email: 'u@example.test' },
         organization: { key: 'org', name: 'Org' },
+        level: 'admin',
+        scope: 'organization',
+        projects: [],
+        environments: [],
+        expires_at: '2027-01-01T00:00:00Z',
+        client_id: 'foxnose-cli',
+        ...this.meExtra,
       });
     }
     if (path === '/oauth/revoke') {
       this.revokeCalls.push(form.token ?? '');
+      await this.onRevoke?.(form.token ?? '');
+      if (this.revokeStatus !== 200) return json(this.revokeStatus, { error: 'server_error' });
       const found = this.refreshTokens.get(form.token ?? '');
       if (found) this.revokedGrants.add(found.grant);
       return json(200, {});
@@ -111,9 +140,45 @@ export class MockCore {
       return json(200, { received: this.echoAuthorization ? authorization : null });
     }
     if (path === '/oauth/token' && form.grant_type === 'refresh_token') {
+      if (this.refreshDelayMs) await new Promise((r) => setTimeout(r, this.refreshDelayMs));
       return this.refresh(form, res, json);
     }
+    if (path === '/oauth/token' && form.grant_type === 'authorization_code') {
+      return this.exchange(form, json);
+    }
     return json(404, { error_code: 'not_found', message: 'nope' });
+  }
+
+  private exchange(
+    form: Record<string, string>,
+    json: (status: number, body: unknown) => void,
+  ): void {
+    const found = this.codes.get(form.code ?? '');
+    const challenge = found?.challenge;
+    const verifierOk =
+      challenge === undefined ||
+      createHash('sha256')
+        .update(form.code_verifier ?? '')
+        .digest('base64url') === challenge;
+    if (
+      !found ||
+      found.used ||
+      !verifierOk ||
+      !form.redirect_uri ||
+      form.resource !== this.origin
+    ) {
+      if (found) found.used = true;
+      return json(400, { error: 'invalid_grant' });
+    }
+    found.used = true;
+    const t = this.issue();
+    this.exchanged.push(t);
+    json(200, {
+      access_token: t.accessToken,
+      refresh_token: t.refreshToken,
+      token_type: 'Bearer',
+      expires_in: 3600,
+    });
   }
 
   private refresh(

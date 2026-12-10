@@ -1,4 +1,12 @@
-import { mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
+import {
+  mkdtempSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  readdirSync,
+  utimesSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -118,6 +126,40 @@ describe('withLock', () => {
     expect(waiterRan).toBe(true);
     release();
     await holder;
+  });
+
+  it('recreates a lock directory that was removed, without spinning', async () => {
+    const nested = join(dir, 'gone');
+    expect(await withLock('x', async () => 'ran', { dir: nested, pollMs: 5 })).toBe('ran');
+    expect(existsSync(join(nested, 'x.lock'))).toBe(false);
+  });
+
+  it('gives up with exit 1 if the directory can never be created', async () => {
+    writeFileSync(join(dir, 'file'), '');
+    await expect(
+      withLock('x', async () => 1, { dir: join(dir, 'file', 'sub'), waitMs: 100, pollMs: 5 }),
+    ).rejects.toThrow();
+  });
+
+  it('removes an abandoned break file, then breaks the stale lock', async () => {
+    writeFileSync(lockFile(), info({ host: 'elsewhere' }));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockFile(), old, old);
+    writeFileSync(`${lockFile()}.break`, 'dead-breaker');
+    utimesSync(`${lockFile()}.break`, old, old);
+    expect(await withLock('x', async () => true, { dir, pollMs: 5 })).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('leaves a fresh break file of a live breaker alone', async () => {
+    writeFileSync(lockFile(), info({ host: 'elsewhere' }));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockFile(), old, old);
+    writeFileSync(`${lockFile()}.break`, 'live-breaker');
+    await expect(
+      withLock('x', async () => true, { dir, pollMs: 5, waitMs: 100 }),
+    ).rejects.toMatchObject({ exitCode: 1 });
+    expect(readFileSync(`${lockFile()}.break`, 'utf8')).toBe('live-breaker');
   });
 
   it('never unlinks a lock that carries another token', async () => {

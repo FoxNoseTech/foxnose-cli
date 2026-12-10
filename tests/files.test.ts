@@ -106,6 +106,17 @@ describe('updateJsonFile', () => {
     );
   });
 
+  it('does not treat an unreadable file as a corrupt one', async () => {
+    const path = join(dir, 'credentials.json');
+    mkdirSync(path); // reading it fails with EISDIR, which is not a parse failure
+    await expect(updateJsonFile(path, 0o600, () => ({}))).rejects.toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining('could not be read'),
+    });
+    expect(statSync(path).isDirectory()).toBe(true);
+    expect(readdirSync(dir).some((f) => f.includes('corrupt'))).toBe(false);
+  });
+
   it('supports deletes through the same path', async () => {
     const path = join(dir, 'a.json');
     await updateJsonFile<Record<string, number>>(path, 0o600, () => ({ a: 1, b: 2 }));

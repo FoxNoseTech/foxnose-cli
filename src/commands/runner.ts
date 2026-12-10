@@ -2,7 +2,7 @@ import { ManagementClient } from '@foxnose/sdk';
 import { cliErrors, resolveAuth } from '../auth/credentials.js';
 import type { Io } from '../io.js';
 import type { RecordedRequest } from '../net/fetchGuard.js';
-import { CliError, EXIT, usageError } from '../output/errors.js';
+import { EXIT, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { collect } from '../sdk/paginate.js';
 import { withAuthRetry } from '../sdk/tokenSession.js';

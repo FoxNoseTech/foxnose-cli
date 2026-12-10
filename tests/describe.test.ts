@@ -13,7 +13,7 @@ async function describeJson() {
 describe('foxnose describe', () => {
   it('lists the exit codes 0 to 8', async () => {
     const doc = await describeJson();
-    expect(doc.version).toBe('0.1.0');
+    expect(doc.version).toBe('0.1.1');
     expect(doc.exit_codes.map((c: { code: number }) => c.code)).toEqual([
       0, 1, 2, 3, 4, 5, 6, 7, 8,
     ]);

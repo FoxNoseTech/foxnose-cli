@@ -207,6 +207,15 @@ describe('foxnose whoami', () => {
     expect(io.out()).toContain('Org (org)');
   });
 
+  it('tells an organization-wide sign-in from one that can use no environment', async () => {
+    await h.seed();
+    const all = await run(['whoami']);
+    expect(all.io.out()).toMatch(/environments\W+\(all\)/);
+    h.core.meExtra = { scope: 'projects', projects: [{ key: 'p' }], environments: [] };
+    const none = await run(['whoami']);
+    expect(none.io.out()).toMatch(/environments\W+\(none\)/);
+  });
+
   it('refreshes an expired token before asking', async () => {
     await h.seed({ expired: true });
     const { code } = await run(['whoami', '--json']);
@@ -273,6 +282,64 @@ describe('foxnose link', () => {
     expect(code).toBe(0);
     expect(io.err()).toContain('does not list environment dev');
     expect(linkFile()).toEqual({ env: 'dev' });
+  });
+
+  it('warns for a project sign-in that does not list the environment', async () => {
+    await h.seed({ profile: { scope: 'projects' } });
+    h.core.meExtra = { scope: 'projects', environments: [{ key: 'prod', project_key: 'p' }] };
+    const { code, io } = await run(['link', '--env', 'dev']);
+    expect(code).toBe(0);
+    expect(io.err()).toContain('does not list environment dev');
+  });
+
+  describe('without flags', () => {
+    const projectGrant = (environments: object[]) => {
+      h.core.meExtra = { scope: 'projects', projects: [{ key: 'p', name: 'P' }], environments };
+    };
+
+    it('links the one environment a project sign-in can use', async () => {
+      await h.seed({ profile: { scope: 'projects' } });
+      projectGrant([
+        { key: 'dev', name: 'Dev', project_key: 'p', project_name: 'P', deleted: false },
+        { key: 'gone', name: 'Gone', project_key: 'p', project_name: 'P', deleted: true },
+      ]);
+      const { code, io } = await run(['link', '--json']);
+      expect(code).toBe(0);
+      expect(linkFile()).toEqual({ org: 'org', project: 'p', env: 'dev' });
+      expect(JSON.parse(io.out())).toMatchObject({ org: 'org', project: 'p', env: 'dev' });
+      expect(io.err()).toBe('');
+    });
+
+    it('lists the choices and writes nothing when there are several', async () => {
+      await h.seed({ profile: { scope: 'projects' } });
+      projectGrant([
+        { key: 'dev', project_key: 'p' },
+        { key: 'prod', project_key: 'q' },
+      ]);
+      const { code, io } = await run(['link']);
+      expect(code).toBe(2);
+      const err = lastError(io).error;
+      expect(err.code).toBe('environment_choice');
+      expect(err.message).toContain('dev (project p), prod (project q)');
+      expect(existsSync(join(cwd, '.foxnose', 'config.json'))).toBe(false);
+    });
+
+    it('exits 2 when the sign-in can use no environment', async () => {
+      await h.seed({ profile: { scope: 'projects' } });
+      projectGrant([]);
+      const { code, io } = await run(['link']);
+      expect(code).toBe(2);
+      expect(lastError(io).error.message).toContain('no environment');
+      expect(existsSync(join(cwd, '.foxnose', 'config.json'))).toBe(false);
+    });
+
+    it('exits 2 for an organization-wide sign-in and points at envs list', async () => {
+      await h.seed();
+      const { code, io } = await run(['link']);
+      expect(code).toBe(2);
+      expect(lastError(io).error.message).toContain('foxnose envs list');
+      expect(existsSync(join(cwd, '.foxnose', 'config.json'))).toBe(false);
+    });
   });
 
   it('does not warn when the grant lists it', async () => {

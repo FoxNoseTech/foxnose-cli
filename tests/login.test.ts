@@ -484,6 +484,34 @@ describe('foxnose login', () => {
       });
     });
 
+    it('a project grant that can use exactly one environment sets both defaults', async () => {
+      h.core.meExtra = {
+        scope: 'projects',
+        projects: [{ key: 'proj' }, { key: 'other' }],
+        environments: [{ key: 'only', project_key: 'other' }],
+      };
+      await login(async (u) => void (await approve(u)));
+      expect(readConfig(h.env).profiles[h.id]).toMatchObject({
+        defaultEnv: 'only',
+        defaultProject: 'other',
+      });
+    });
+
+    it('a project grant that can use several environments sets no environment', async () => {
+      h.core.meExtra = {
+        scope: 'projects',
+        projects: [{ key: 'proj' }],
+        environments: [
+          { key: 'a', project_key: 'proj' },
+          { key: 'b', project_key: 'proj' },
+        ],
+      };
+      await login(async (u) => void (await approve(u)));
+      const profile = readConfig(h.env).profiles[h.id]!;
+      expect(profile.defaultEnv).toBeUndefined();
+      expect(profile.defaultProject).toBe('proj');
+    });
+
     it('an organization-wide grant sets no defaults', async () => {
       await login(async (u) => void (await approve(u)));
       const profile = readConfig(h.env).profiles[h.id]!;

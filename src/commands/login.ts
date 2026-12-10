@@ -118,7 +118,10 @@ export function loginDefaults(
   let defaultProject: string | undefined;
   if (envFlag) {
     defaultEnv = envFlag;
-  } else if (me.scope === 'environments' && environments.length === 1) {
+  } else if (
+    (me.scope === 'environments' || me.scope === 'projects') &&
+    environments.length === 1
+  ) {
     defaultEnv = (environments[0] as { key: string }).key;
   }
   if (defaultEnv) {
@@ -132,7 +135,10 @@ export function loginDefaults(
   if (previous && !defaultEnv && !defaultProject) {
     const reachable = (key: string | undefined, list: { key: string }[], scoped: boolean) =>
       key !== undefined && (!scoped || list.some((i) => i.key === key));
-    if (reachable(previous.defaultEnv, environments, me.scope === 'environments')) {
+    // a project sign-in lists the environments it can use
+    const envScoped =
+      me.scope === 'environments' || (me.scope === 'projects' && environments.length > 0);
+    if (reachable(previous.defaultEnv, environments, envScoped)) {
       defaultEnv = previous.defaultEnv;
     }
     if (reachable(previous.defaultProject, projects, me.scope === 'projects')) {

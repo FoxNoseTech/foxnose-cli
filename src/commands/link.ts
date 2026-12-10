@@ -4,7 +4,7 @@ import type { Command } from 'commander';
 import { resolveAuth } from '../auth/credentials.js';
 import { resolveContext } from '../config/context.js';
 import type { Io } from '../io.js';
-import { CliError, usageError } from '../output/errors.js';
+import { CliError, EXIT, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { fetchGrant } from './whoami.js';
 import type { CommandRegistrar } from './index.js';
@@ -24,7 +24,12 @@ export interface LinkFlags {
   json?: boolean;
 }
 
-/** Warns when a sign-in limited to some environments does not list `env`. Never fails. */
+/** A sign-in that lists the environments it can use: one for some environments or projects. */
+function listsEnvironments(scope: unknown): boolean {
+  return scope === 'environments' || scope === 'projects';
+}
+
+/** Warns when a sign-in limited to some environments or projects does not list `env`. Never fails. */
 async function warnIfOutsideGrant(
   env: string,
   io: Io,
@@ -34,7 +39,7 @@ async function warnIfOutsideGrant(
   try {
     const warn = warnTo(io);
     const ctx = resolveContext({}, io.env, { cwd, warn: () => {} });
-    if (ctx.profile?.scope !== 'environments') return;
+    if (!listsEnvironments(ctx.profile?.scope)) return;
     const store = openCredentialStore(io, deps);
     await withGuardedFetch(ctx.apiUrl, deps, async (fetchImpl) => {
       const resolved = await resolveAuth(ctx, { env: io.env, store, fetchImpl });
@@ -63,16 +68,60 @@ function refuseSymlink(path: string): void {
   }
 }
 
+const NOTHING_TO_LINK = 'Nothing to link. Pass --org, --project or --env.';
+
+/**
+ * The link for `foxnose link` without flags: the one environment the sign-in can use. A sign-in
+ * that can use several lists them in the error, to pick one with --env.
+ */
+async function pickFromSignIn(
+  io: Io,
+  deps: SessionCommandDeps,
+  cwd: string,
+): Promise<Record<string, string>> {
+  const ctx = resolveContext({}, io.env, { cwd, warn: () => {} });
+  if (!ctx.profile) throw usageError(NOTHING_TO_LINK);
+  const store = openCredentialStore(io, deps);
+  return withGuardedFetch(ctx.apiUrl, deps, async (fetchImpl) => {
+    const resolved = await resolveAuth(ctx, { env: io.env, store, fetchImpl });
+    if (resolved.kind !== 'oauth' || !resolved.session) throw usageError(NOTHING_TO_LINK);
+    const grant = await fetchGrant(oauthClient(ctx.apiUrl, fetchImpl), resolved.session);
+    if (!listsEnvironments(grant.scope)) {
+      throw usageError(
+        'Your sign-in covers the whole organization. Pass --env; foxnose envs list --project <key> lists the environments.',
+      );
+    }
+    const usable = (grant.environments ?? []).filter((e) => !e.deleted);
+    if (usable.length === 1) {
+      const env = usable[0]!;
+      return {
+        org: grant.organization.key,
+        ...(env.project_key ? { project: env.project_key } : {}),
+        env: env.key,
+      };
+    }
+    if (usable.length === 0) {
+      throw usageError('Your sign-in lists no environment you can use. Pass --env.');
+    }
+    const choices = usable
+      .map((e) => (e.project_key ? `${e.key} (project ${e.project_key})` : e.key))
+      .join(', ');
+    throw new CliError(
+      `Your sign-in can use ${usable.length} environments: ${choices}. Pick one with foxnose link --env <key>.`,
+      { exitCode: EXIT.usage, code: 'environment_choice' },
+    );
+  });
+}
+
 export async function runLink(flags: LinkFlags, io: Io, deps: SessionCommandDeps = {}) {
-  const link: Record<string, string> = {};
+  const cwd = deps.cwd ?? process.cwd();
+  let link: Record<string, string> = {};
   for (const key of ['org', 'project', 'env'] as const) {
     const value = flags[key];
     if (value !== undefined && value !== '') link[key] = value;
   }
-  if (Object.keys(link).length === 0) {
-    throw usageError('Nothing to link. Pass --org, --project or --env.');
-  }
-  const cwd = deps.cwd ?? process.cwd();
+  const picked = Object.keys(link).length === 0;
+  if (picked) link = await pickFromSignIn(io, deps, cwd);
   const dir = join(cwd, '.foxnose');
   refuseSymlink(dir);
   mkdirSync(dir, { recursive: true });
@@ -91,7 +140,7 @@ export async function runLink(flags: LinkFlags, io: Io, deps: SessionCommandDeps
     }
     throw err;
   }
-  if (link.env) await warnIfOutsideGrant(link.env, io, deps, cwd);
+  if (link.env && !picked) await warnIfOutsideGrant(link.env, io, deps, cwd);
   writeResult(
     { path, ...link },
     { json: wantsJson({ json: flags.json }, io.env), stdout: io.stdout },
@@ -105,7 +154,9 @@ export function linkCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
       destructive: false,
       notes: 'Writes .foxnose/config.json in the current directory.',
     })
-      .description('write .foxnose/config.json for this directory')
+      .description(
+        'write .foxnose/config.json for this directory; without flags, link the one environment your sign-in can use',
+      )
       .option('--org <key>', 'organization key')
       .option('--project <key>', 'project key')
       .option('--env <key>', 'environment key')

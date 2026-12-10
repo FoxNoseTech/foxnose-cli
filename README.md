@@ -19,7 +19,7 @@ foxnose login
 
 This opens the browser, where you approve the access the CLI asks for. On a machine without a browser, run `foxnose login --no-browser`: it prints the sign-in URL for you to open elsewhere. With `--json`, it prints one NDJSON line per event, and the first one holds the URL.
 
-`foxnose whoami` shows the current sign-in. `foxnose logout` revokes it; `--all` signs out of every organization on the API origin.
+`foxnose whoami` shows the current sign-in. A sign-in for some projects or environments lists the environments it can use, with their keys. `foxnose logout` revokes it; `--all` signs out of every organization on the API origin.
 
 Credentials go to the OS keychain. `--insecure-storage` stores them in a file instead.
 
@@ -32,7 +32,7 @@ Credentials from the environment take precedence over a stored sign-in:
 | `FOXNOSE_TOKEN`                                       | a management access token            |
 | `FOXNOSE_MGMT_PUBLIC_KEY`, `FOXNOSE_MGMT_PRIVATE_KEY` | a management API key pair (set both) |
 
-The target of a command comes from flags, then `FOXNOSE_ORG`, `FOXNOSE_PROJECT` and `FOXNOSE_ENV`, then the nearest `.foxnose/config.json`. `foxnose link --org <org> --project <project> --env <env>` writes that file. `FOXNOSE_API_URL` selects the API origin and `FOXNOSE_CONFIG_DIR` the directory for the CLI's own files.
+The target of a command comes from flags, then `FOXNOSE_ORG`, `FOXNOSE_PROJECT` and `FOXNOSE_ENV`, then the nearest `.foxnose/config.json`. `foxnose link --org <org> --project <project> --env <env>` writes that file. Without flags, `foxnose link` links the one environment a sign-in for some projects or environments can use; when it can use several, it lists them and exits 2. `FOXNOSE_API_URL` selects the API origin and `FOXNOSE_CONFIG_DIR` the directory for the CLI's own files.
 
 ## Commands
 

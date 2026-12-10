@@ -60,7 +60,31 @@ describe('fetch guard', () => {
     guard = undefined;
   });
 
+  it('records the status of every request it sends, in order, but not the internal fetch', async () => {
+    core.mgmt = (req) => (req.method === 'DELETE' ? { status: 202 } : undefined);
+    guard = installFetchGuard({ apiOrigin: core.origin, dryRun: false });
+    await fetch(`${core.origin}/echo`);
+    await fetch(`${core.origin}/v1/e/collections/tree/collection/?key=k`, { method: 'DELETE' });
+    await guard.internalFetch(`${core.origin}/echo`);
+    expect(guard.responses).toEqual([
+      { method: 'GET', url: `${core.origin}/echo`, status: 200 },
+      {
+        method: 'DELETE',
+        url: `${core.origin}/v1/e/collections/tree/collection/?key=k`,
+        status: 202,
+      },
+    ]);
+  });
+
   describe('dry run', () => {
+    it('keeps the writes it answered itself out of the statuses', async () => {
+      guard = installFetchGuard({ apiOrigin: core.origin, dryRun: true });
+      await fetch(`${core.origin}/echo`);
+      await fetch(`${core.origin}/x/`, { method: 'DELETE' });
+      expect(guard.responses.map((r) => [r.method, r.status])).toEqual([['GET', 200]]);
+      expect(guard.recorded.map((r) => r.method)).toEqual(['DELETE']);
+    });
+
     it('passes GET and HEAD through', async () => {
       guard = installFetchGuard({ apiOrigin: core.origin, dryRun: true });
       expect((await fetch(`${core.origin}/echo`)).status).toBe(200);

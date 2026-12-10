@@ -80,9 +80,11 @@ export async function withManagementClient<T>(
   ) => Promise<T>,
 ): Promise<T> {
   const store = openCredentialStore(io, deps);
+  // The management SDK uses the global fetch, so the guard is always installed here: an
+  // injected fetch would leave its requests unchecked, dry runs unrecorded and statuses unseen.
   return withGuardedFetch(
     target.apiUrl,
-    deps,
+    { ...deps, fetchImpl: undefined },
     async (fetchImpl, recorded, responses) => {
       const resolved = await resolveAuth(
         { apiUrl: target.apiUrl, profileId: target.profileId },

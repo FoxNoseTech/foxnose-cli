@@ -1,6 +1,7 @@
 import { ManagementClient } from '@foxnose/sdk';
 import { cliErrors, resolveAuth } from '../auth/credentials.js';
 import type { Io } from '../io.js';
+import type { RecordedRequest } from '../net/fetchGuard.js';
 import { CliError, EXIT, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { collect } from '../sdk/paginate.js';
@@ -51,7 +52,55 @@ function scoped(spec: ResourceSpec, base: ReturnType<typeof resolveCommandContex
   return { apiUrl: base.apiUrl, org: base.org, project: base.project ?? '', env: '' };
 }
 
-const DRY_RUN_NOTE = 'Nothing was sent. Keys shown as dry-run-<n> would be assigned by the server.';
+export const DRY_RUN_NOTE =
+  'Nothing was sent. Keys shown as dry-run-<n> would be assigned by the server.';
+
+export interface ClientTarget {
+  apiUrl: string;
+  profileId?: string;
+  /** Workspace routes (organizations, projects) ignore it; the client still requires one. */
+  environmentKey: string;
+  dryRun: boolean;
+}
+
+/**
+ * Runs `fn` with the fetch guard installed, the credentials resolved and a management client.
+ * `retry` wraps each use of the client so a 401 refreshes the token once. In dry-run mode
+ * `recorded` holds the writes that were not sent.
+ */
+export async function withManagementClient<T>(
+  io: Io,
+  deps: SessionCommandDeps,
+  target: ClientTarget,
+  fn: (
+    client: ManagementClient,
+    recorded: RecordedRequest[],
+    retry: <R>(run: () => Promise<R>) => Promise<R>,
+  ) => Promise<T>,
+): Promise<T> {
+  const store = openCredentialStore(io, deps);
+  return withGuardedFetch(
+    target.apiUrl,
+    deps,
+    async (fetchImpl, recorded) => {
+      const resolved = await resolveAuth(
+        { apiUrl: target.apiUrl, profileId: target.profileId },
+        { env: io.env, store, fetchImpl, lockOptions: deps.lockOptions },
+      );
+      const client = new ManagementClient({
+        baseUrl: target.apiUrl,
+        environmentKey: target.environmentKey,
+        auth: resolved.auth,
+      });
+      try {
+        return await fn(client, recorded, (run) => withAuthRetry(resolved.session, run));
+      } finally {
+        client.close();
+      }
+    },
+    { dryRun: target.dryRun },
+  );
+}
 
 /** Runs one verb of a resource: context, confirmation, auth, the call, then the output. */
 export async function runResource(
@@ -113,45 +162,34 @@ export async function runResource(
     }
   }
 
-  const store = openCredentialStore(io, deps);
-  await withGuardedFetch(
-    ctx.apiUrl,
+  await withManagementClient(
+    io,
     deps,
-    async (fetchImpl, recorded) => {
-      const resolved = await resolveAuth(
-        { apiUrl: ctx.apiUrl, profileId: base.profileId },
-        { env: io.env, store, fetchImpl, lockOptions: deps.lockOptions },
-      );
-      // Workspace routes (organizations, projects, environments) ignore the environment key
-      // in their path; the client still requires one.
-      const client = new ManagementClient({
-        baseUrl: ctx.apiUrl,
-        environmentKey: spec.scope === 'env' ? ctx.env : '_',
-        auth: resolved.auth,
-      });
-      try {
-        const result = await withAuthRetry(resolved.session, async () => {
-          const answer = await verb.run(client, ctx, positional, body, flags);
-          return name === 'list'
-            ? collect(client, answer as unknown[], limit, {
-                apiOrigin: ctx.apiUrl,
-                errors: cliErrors,
-              })
-            : answer;
-        });
-        if (dryRun) {
-          writeResult(
-            { dry_run: true, requests: recorded, note: DRY_RUN_NOTE },
-            { json, stdout: io.stdout },
-          );
-          return;
-        }
-        output(result, name === 'list', verb.oneTimeSecret === true, spec, json, io);
-      } finally {
-        client.close();
-      }
+    {
+      apiUrl: ctx.apiUrl,
+      profileId: base.profileId,
+      environmentKey: spec.scope === 'env' ? ctx.env : '_',
+      dryRun,
     },
-    { dryRun },
+    async (client, recorded, retry) => {
+      const result = await retry(async () => {
+        const answer = await verb.run(client, ctx, positional, body, flags);
+        return name === 'list'
+          ? collect(client, answer as unknown[], limit, {
+              apiOrigin: ctx.apiUrl,
+              errors: cliErrors,
+            })
+          : answer;
+      });
+      if (dryRun) {
+        writeResult(
+          { dry_run: true, requests: recorded, note: DRY_RUN_NOTE },
+          { json, stdout: io.stdout },
+        );
+        return;
+      }
+      output(result, name === 'list', verb.oneTimeSecret === true, spec, json, io);
+    },
   );
   return EXIT.ok;
 }

@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { apiCommand } from '../../src/commands/api.js';
 import { resourceSpecs } from '../../src/commands/resources.js';
 import { resourceCommands } from '../../src/commands/table.js';
 import type { Io } from '../../src/io.js';
@@ -46,7 +47,8 @@ export async function mgmtHarness(): Promise<MgmtHarness> {
         env: { ...h.env, FOXNOSE_ENV: 'dev', FOXNOSE_PROJECT: 'proj', ...opts.env },
       });
       if (opts.io?.stdin) io.stdin = opts.io.stdin;
-      const commands = [resourceCommands(resourceSpecs, { cwd, lockOptions: { pollMs: 10 } })];
+      const deps = { cwd, lockOptions: { pollMs: 10 } };
+      const commands = [resourceCommands(resourceSpecs, deps), apiCommand(deps)];
       const code = await main(args, io, { commands });
       return { code, io };
     },

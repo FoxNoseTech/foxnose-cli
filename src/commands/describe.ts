@@ -34,6 +34,7 @@ const EXAMPLES: Record<string, string[]> = {
   logout: ['foxnose logout'],
   api: ['foxnose api GET /v1/my-env/locales/'],
   export: ['foxnose export --env my-env -o schema.yaml'],
+  'skill install': ['foxnose skill install --target claude', 'foxnose skill install --print'],
   describe: ['foxnose describe --json'],
 };
 

@@ -1,0 +1,43 @@
+---
+name: foxnose
+description: Manage a FoxNose project (collections, fields, resources, keys, schema export) with the foxnose command-line tool. Use when the task reads or changes FoxNose management data.
+---
+
+# FoxNose CLI
+
+Use the `foxnose` command to read and change a FoxNose project.
+
+## Set up
+
+1. Install once: `npm i -g @foxnose/cli`. Use `npx -y @foxnose/cli@<version>` only for a one-off run.
+2. Sign in: run `foxnose login --json`. It prints one NDJSON line with the sign-in URL. Give that URL to the person, ask them to open it and approve, and wait for the command to finish.
+3. Link the directory: `foxnose link --org <org> --project <project> --env <env>`. This writes `.foxnose/config.json`.
+
+## Rules
+
+- Always pass `--json` and parse its output.
+- Before any command that writes, run it with `--dry-run` first. Show the person what would be sent, and run it for real only after they agree.
+- A destructive command needs `--yes`. Pass `--yes` only after the person has explicitly said to go ahead with that exact change.
+- Never print or store keys, tokens or secrets in files you create.
+
+## Exit codes
+
+| Code | Meaning                            |
+| ---- | ---------------------------------- |
+| 0    | success                            |
+| 1    | API or operational error           |
+| 2    | usage error                        |
+| 3    | not authenticated or token expired |
+| 4    | permission denied                  |
+| 5    | not found                          |
+| 6    | conflict                           |
+| 7    | rate, plan or spend limit          |
+| 8    | reserved for plan `--exit-code`    |
+
+On 3, run `foxnose login --json` again. On 4, tell the person what is missing; do not retry.
+
+## Find what to run
+
+- `foxnose describe --json` lists every command with its arguments, options, whether it writes and whether it is destructive. Read it before guessing a command.
+- `foxnose api <METHOD> <path>` calls a management route that has no command. It also takes `--dry-run`, and a DELETE needs `--yes`.
+- `foxnose export` writes the schema of an environment as YAML or JSON. Use it to read the current structure.

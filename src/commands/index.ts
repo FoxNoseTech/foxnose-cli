@@ -6,6 +6,7 @@ import { exportCommand } from './export.js';
 import { linkCommand } from './link.js';
 import { loginCommand } from './login.js';
 import { logoutCommand } from './logout.js';
+import { skillCommand } from './skill.js';
 import { resourceSpecs } from './resources.js';
 import { resourceCommands } from './table.js';
 import { whoamiCommand } from './whoami.js';
@@ -23,4 +24,5 @@ export const registrars: CommandRegistrar[] = [
   apiCommand(),
   exportCommand(),
   describeCommand(),
+  skillCommand(),
 ];

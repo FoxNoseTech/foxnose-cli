@@ -1,9 +1,17 @@
 import type { Command } from 'commander';
 import type { Io } from '../io.js';
+import { linkCommand } from './link.js';
 import { loginCommand } from './login.js';
+import { logoutCommand } from './logout.js';
+import { whoamiCommand } from './whoami.js';
 
 /** A command module registers its commands on the program. */
 export type CommandRegistrar = (program: Command, io: Io) => void;
 
 /** Later tasks add their registrars here. */
-export const registrars: CommandRegistrar[] = [loginCommand()];
+export const registrars: CommandRegistrar[] = [
+  loginCommand(),
+  logoutCommand(),
+  whoamiCommand(),
+  linkCommand(),
+];

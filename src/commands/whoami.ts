@@ -56,6 +56,32 @@ export async function fetchGrant(oauth: OAuthClient, session: TokenSession): Pro
   }
 }
 
+/** The JSON form keeps the structure; the human form flattens it to readable lines. */
+function describeGrant(info: GrantInfo, json: boolean) {
+  const projects = info.projects ?? [];
+  const environments = info.environments ?? [];
+  if (json) {
+    return {
+      user: info.user.email,
+      organization: info.organization,
+      level: info.level,
+      scope: info.scope,
+      projects,
+      environments,
+      expires_at: info.expires_at,
+    };
+  }
+  return {
+    user: info.user.email,
+    organization: `${info.organization.name} (${info.organization.key})`,
+    level: info.level,
+    scope: info.scope,
+    projects: projects.map(label).join(', ') || '(all)',
+    environments: environments.map(label).join(', ') || '(all)',
+    expires_at: info.expires_at,
+  };
+}
+
 export async function runWhoami(
   flags: WhoamiFlags,
   io: Io,
@@ -75,34 +101,19 @@ export async function runWhoami(
       fetchImpl,
       lockOptions: deps.lockOptions,
     });
-    if (resolved.kind !== 'oauth' || !resolved.session) {
-      const auth = resolved.kind === 'key' ? 'management_key' : 'token';
-      writeResult({ auth, environment: ctx.env ?? null }, { json, stdout: io.stdout });
+    if (resolved.kind === 'key') {
+      writeResult(
+        { auth: 'management_key', environment: ctx.env ?? null },
+        { json, stdout: io.stdout },
+      );
       return;
     }
-    const info = await fetchGrant(oauthClient(ctx.apiUrl, fetchImpl), resolved.session);
-    const projects = info.projects ?? [];
-    const environments = info.environments ?? [];
-    const doc = json
-      ? {
-          user: info.user.email,
-          organization: info.organization,
-          level: info.level,
-          scope: info.scope,
-          projects,
-          environments,
-          expires_at: info.expires_at,
-        }
-      : {
-          user: info.user.email,
-          organization: `${info.organization.name} (${info.organization.key})`,
-          level: info.level,
-          scope: info.scope,
-          projects: projects.map(label).join(', ') || '(all)',
-          environments: environments.map(label).join(', ') || '(all)',
-          expires_at: info.expires_at,
-        };
-    writeResult(doc, { json, stdout: io.stdout });
+    const oauth = oauthClient(ctx.apiUrl, fetchImpl);
+    const info =
+      resolved.kind === 'token'
+        ? ((await oauth.me(io.env.FOXNOSE_TOKEN as string)) as GrantInfo)
+        : await fetchGrant(oauth, resolved.session as TokenSession);
+    writeResult(describeGrant(info, json), { json, stdout: io.stdout });
   });
 }
 

@@ -1,10 +1,19 @@
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { hostname as osHostname } from 'node:os';
+import { join } from 'node:path';
 import type { Command } from 'commander';
 import { startLoopback } from '../auth/loopback.js';
 import { newState, pkcePair } from '../auth/pkce.js';
-import { type CredentialStore } from '../auth/storage.js';
+import type { CredentialStore, StoreKind } from '../auth/storage.js';
 import { resolveContext } from '../config/context.js';
-import { profileId, readConfig, type Config, type Profile } from '../config/store.js';
+import {
+  profileId,
+  quarantineCorruptConfig,
+  readConfig,
+  type Config,
+  type Profile,
+} from '../config/store.js';
+import { configDir } from '../config/paths.js';
 import type { Io } from '../io.js';
 import { CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
@@ -64,8 +73,14 @@ interface Me {
   expires_at?: unknown;
 }
 
+/** What one backend held before the login: a copy, nothing, or unknown (unreachable). */
+type Held = StoredTokens | null | 'unknown';
+
 interface Captured {
+  /** The entry the login replaces, as a reader would have found it. */
   tokens: StoredTokens | null;
+  backends: Record<StoreKind, Held>;
+  credentialsFileExisted: boolean;
   profile: Profile | undefined;
   defaultProfile: string | undefined;
 }
@@ -130,6 +145,9 @@ export async function runLogin(flags: LoginFlags, io: Io, deps: LoginDeps = {}):
   if (flags.env !== undefined && !ENV_KEY.test(flags.env)) {
     throw usageError('--env must be an environment key (letters, digits, "-" and "_")');
   }
+  // A config.json that does not parse would block every command, login included.
+  const moved = await quarantineCorruptConfig(io.env);
+  if (moved) warn(`config.json was unreadable and was moved to ${moved}; starting afresh`);
   const ctx = resolveContext({ apiUrl: flags.apiUrl, env: flags.env }, io.env, {
     cwd: deps.cwd,
     warn,
@@ -182,19 +200,19 @@ export async function runLogin(flags: LoginFlags, io: Io, deps: LoginDeps = {}):
       accessExpiresAt: Date.now() + tokens.expiresIn * 1000,
     };
 
+    // From here the new grant is live: whatever fails must revoke it.
+    const outcome = { revoked: false };
     let me: Me;
     try {
       me = (await oauth.me(tokens.accessToken)) as Me;
+      const id = profileId(apiUrl, me.organization.key);
+      await lockRunner(io, deps)(refreshLockName(id), () =>
+        saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io, outcome }),
+      );
     } catch (err) {
-      await revokeQuietly(oauth, stored.refreshToken, warn);
+      if (!outcome.revoked) await revokeQuietly(oauth, stored.refreshToken, warn);
       throw err;
     }
-
-    const id = profileId(apiUrl, me.organization.key);
-    const lock = lockRunner(io, deps);
-    await lock(refreshLockName(id), () =>
-      saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io }),
-    );
 
     writeResult(
       {
@@ -233,6 +251,8 @@ interface SaveArgs {
   flags: LoginFlags;
   deps: LoginDeps;
   io: Io;
+  /** Set once the new grant's revocation has been attempted, so it is not attempted twice. */
+  outcome: { revoked: boolean };
 }
 
 /**
@@ -245,10 +265,7 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   let old: Captured | undefined;
   try {
     const config = readConfig(a.io.env);
-    old = {
-      tokens: await a.store.get(a.id),
-      ...entriesOf(config, a.id, a.apiUrl),
-    };
+    old = await capture(a, config);
     const kind = await a.store.set(a.id, a.stored);
     const profile: Profile = {
       apiUrl: a.apiUrl,
@@ -270,10 +287,15 @@ async function saveLogin(a: SaveArgs): Promise<void> {
     );
   } catch (err) {
     const restored = await restore(a, old);
-    await revokeQuietly(a.oauth, a.stored.refreshToken, warn);
+    const revoked = await revokeQuietly(a.oauth, a.stored.refreshToken, warn);
+    a.outcome.revoked = true;
     const cause = err instanceof CliError ? err.message : 'the credentials could not be written';
     throw new CliError(
-      `Sign-in could not be saved: ${cause}. The new sign-in was revoked.${
+      `Sign-in could not be saved: ${cause}. ${
+        revoked
+          ? 'The new sign-in was revoked.'
+          : 'The new sign-in could not be revoked; revoke it in the dashboard.'
+      }${
         restored
           ? ' Your previous sign-in is unchanged.'
           : ' Your previous sign-in could not be restored; run foxnose login again.'
@@ -294,15 +316,54 @@ async function saveLogin(a: SaveArgs): Promise<void> {
   }
 }
 
-/** Puts the captured tokens and config entries back. Returns false if any step failed. */
+/** Reads every backend separately, so a rollback can put each one back exactly. */
+async function capture(a: SaveArgs, config: Config): Promise<Captured> {
+  const read = async (kind: StoreKind): Promise<Held> => {
+    try {
+      return await a.store.getFrom(kind, a.id);
+    } catch {
+      return 'unknown';
+    }
+  };
+  const backends = { keychain: await read('keychain'), file: await read('file') };
+  const profile = config.profiles[a.id];
+  const order: StoreKind[] =
+    profile?.storage === 'file' ? ['file', 'keychain'] : ['keychain', 'file'];
+  const found = order
+    .map((kind) => backends[kind])
+    .find((v): v is StoredTokens => v !== null && v !== 'unknown');
+  return {
+    tokens: found ?? null,
+    backends,
+    credentialsFileExisted: existsSync(join(configDir(a.io.env), 'credentials.json')),
+    ...entriesOf(config, a.id, a.apiUrl),
+  };
+}
+
+/** Puts the captured backends and config entries back. Returns false if any step failed. */
 async function restore(a: SaveArgs, old: Captured | undefined): Promise<boolean> {
   if (!old) return true; // nothing was changed before the capture failed
   let ok = true;
-  try {
-    if (old.tokens) await a.store.set(a.id, old.tokens);
-    else await a.store.delete(a.id);
-  } catch {
-    ok = false;
+  for (const kind of ['keychain', 'file'] as StoreKind[]) {
+    const held = old.backends[kind];
+    if (held === 'unknown') continue; // never readable, so never touched
+    try {
+      if (held) await a.store.setIn(kind, a.id, held);
+      else await a.store.deleteFrom(kind, a.id);
+    } catch {
+      ok = false;
+    }
+  }
+  if (!old.credentialsFileExisted) {
+    // Deleting the last entry leaves an empty file behind that was not there before.
+    const path = join(configDir(a.io.env), 'credentials.json');
+    try {
+      if (existsSync(path) && Object.keys(JSON.parse(readFileSync(path, 'utf8'))).length === 0) {
+        unlinkSync(path);
+      }
+    } catch {
+      ok = false;
+    }
   }
   try {
     const now = entriesOf(readConfig(a.io.env), a.id, a.apiUrl);

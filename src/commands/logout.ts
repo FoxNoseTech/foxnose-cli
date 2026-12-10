@@ -4,6 +4,7 @@ import { readConfig, updateConfig, type Config } from '../config/store.js';
 import type { Io } from '../io.js';
 import { CliError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
+import type { StoredTokens } from '../sdk/types.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import { refreshLockName } from '../sdk/tokenSession.js';
 import type { CommandRegistrar } from './index.js';
@@ -54,12 +55,27 @@ export async function runLogout(
     const oauth = oauthClient(ctx.apiUrl, fetchImpl);
     for (const id of ids) {
       await lock(refreshLockName(id), async () => {
-        const tokens = await store.get(id);
+        let tokens: StoredTokens | null = null;
+        try {
+          tokens = await store.get(id);
+        } catch (err) {
+          if (!flags.force) throw err;
+          warn(
+            'The stored sign-in could not be read, so it was not revoked and may stay valid until it expires; revoke it in the dashboard.',
+          );
+        }
         if (tokens) {
           if (tokens.refreshing) {
             // The refresh outcome is unknown, so the pair that is live is not known either.
-            await bestEffort(oauth, tokens.refreshToken);
-            await bestEffort(oauth, tokens.accessToken);
+            const retired = [
+              await bestEffort(oauth, tokens.refreshToken),
+              await bestEffort(oauth, tokens.accessToken),
+            ];
+            if (!retired.includes(true)) {
+              warn(
+                'The sign-in could not be revoked and may stay valid until it expires or you revoke it in the dashboard.',
+              );
+            }
           } else {
             try {
               await oauth.revoke(tokens.refreshToken);
@@ -77,7 +93,12 @@ export async function runLogout(
             }
           }
         }
-        await store.delete(id);
+        try {
+          await store.delete(id);
+        } catch (err) {
+          if (!flags.force) throw err;
+          warn('The stored sign-in could not be removed from the OS keychain; remove it by hand.');
+        }
         await updateConfig((cfg: Config) => withoutProfile(cfg, id), io.env);
       });
       done.push(id);
@@ -90,11 +111,12 @@ export async function runLogout(
   );
 }
 
-async function bestEffort(oauth: OAuthClient, token: string): Promise<void> {
+async function bestEffort(oauth: OAuthClient, token: string): Promise<boolean> {
   try {
     await oauth.revoke(token);
+    return true;
   } catch {
-    /* the local copy is removed regardless */
+    return false; // the local copy is removed regardless
   }
 }
 

@@ -25,6 +25,31 @@ const HEADERS = {
   connection: 'close',
 };
 
+const RAW_HEADERS = Object.entries(HEADERS)
+  .map(([name, value]) => `${name}: ${value}\r\n`)
+  .join('');
+
+/** Parses a raw query, rejecting malformed percent escapes that URLSearchParams would accept. */
+function parseQuery(raw: string): [string, string][] | null {
+  if (raw === '') return [];
+  const pairs: [string, string][] = [];
+  for (const part of raw.split('&')) {
+    if (part === '') continue;
+    const eq = part.indexOf('=');
+    const name = eq === -1 ? part : part.slice(0, eq);
+    const value = eq === -1 ? '' : part.slice(eq + 1);
+    try {
+      pairs.push([
+        decodeURIComponent(name.replace(/\+/g, ' ')),
+        decodeURIComponent(value.replace(/\+/g, ' ')),
+      ]);
+    } catch {
+      return null;
+    }
+  }
+  return pairs;
+}
+
 function page(res: ServerResponse, status: number, text: string): void {
   res.writeHead(status, HEADERS);
   res.end(`<!doctype html><meta charset="utf-8"><title>FoxNose</title><p>${text}</p>`);
@@ -70,12 +95,9 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
     const path = qIndex === -1 ? target : target.slice(0, qIndex);
     if (path !== '/callback' || host !== `127.0.0.1:${port}`) return page(res, 404, 'Not found');
 
-    let query: URLSearchParams;
-    try {
-      query = new URLSearchParams(qIndex === -1 ? '' : target.slice(qIndex + 1));
-    } catch {
-      return page(res, 400, 'Bad request');
-    }
+    const pairs = parseQuery(qIndex === -1 ? '' : target.slice(qIndex + 1));
+    if (pairs === null) return page(res, 400, 'Bad request');
+    const query = { getAll: (name: string) => pairs.filter(([k]) => k === name).map(([, v]) => v) };
     const states = query.getAll('state');
     const [state] = states;
     if (states.length !== 1 || state === undefined || !sameSecret(state, opts.state)) {
@@ -119,8 +141,9 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   });
   server.on('clientError', (_err, socket) => {
     // A malformed request line: answer it and keep listening.
-    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n');
-    else socket.destroy();
+    if (socket.writable) {
+      socket.end(`HTTP/1.1 400 Bad Request\r\n${RAW_HEADERS}content-length: 0\r\n\r\n`);
+    } else socket.destroy();
   });
 
   await new Promise<void>((resolve, reject) => {

@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,6 +10,8 @@ import { whoamiCommand } from '../src/commands/whoami.js';
 import { resolveContext } from '../src/config/context.js';
 import { readConfig } from '../src/config/store.js';
 import { main } from '../src/main.js';
+import { openStore } from '../src/auth/storage.js';
+import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { harness, type Harness } from './helpers/sessionHarness.js';
 
 let h: Harness;
@@ -23,11 +25,11 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-const deps = () => ({ cwd, lockOptions: { pollMs: 10 } });
-const run = (args: string[], extraEnv: Record<string, string> = {}) => {
+const deps = (over: object = {}) => ({ cwd, lockOptions: { pollMs: 10 }, ...over });
+const run = (args: string[], extraEnv: Record<string, string> = {}, over: object = {}) => {
   const io = h.io(extraEnv);
   return main(args, io, {
-    commands: [logoutCommand(deps()), whoamiCommand(deps()), linkCommand(deps())],
+    commands: [logoutCommand(deps(over)), whoamiCommand(deps(over)), linkCommand(deps(over))],
   }).then((code) => ({ code, io }));
 };
 const lastError = (io: { err(): string }) => {
@@ -278,5 +280,116 @@ describe('foxnose link', () => {
     h.core.meExtra = { scope: 'environments', environments: [{ key: 'dev', project_key: 'p' }] };
     const { io } = await run(['link', '--env', 'dev']);
     expect(io.err()).toBe('');
+  });
+});
+
+describe('foxnose whoami with FOXNOSE_TOKEN', () => {
+  it('asks /oauth/me with that bearer token and prints the identity', async () => {
+    const t = h.core.issue();
+    const { code, io } = await run(['whoami', '--json'], { FOXNOSE_TOKEN: t.accessToken });
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out())).toMatchObject({
+      user: 'u@example.test',
+      organization: { key: 'org', name: 'Org' },
+    });
+    const call = h.core.seen.find((r) => r.path === '/oauth/me');
+    expect(call?.authorization).toBe(`Bearer ${t.accessToken}`);
+    expect(io.out() + io.err()).not.toContain(t.accessToken);
+  });
+
+  it('exits 3 when core refuses the token', async () => {
+    const { code } = await run(['whoami'], { FOXNOSE_TOKEN: 'fxm_unknown' });
+    expect(code).toBe(3);
+  });
+});
+
+describe('logout with a failing keychain', () => {
+  const unreachable = async () => {
+    const t = await h.seed({ profile: { storage: 'keychain' } });
+    await h.store.deleteFrom('file', h.id);
+    return t;
+  };
+
+  it('--force removes a keychain profile whose keychain cannot be reached', async () => {
+    await unreachable();
+    const failed = await run(['logout'], {}, { keyring: null });
+    expect(failed.code).toBe(1);
+    expect(readConfig(h.env).profiles[h.id]).toBeDefined();
+
+    const forced = await run(['logout', '--force'], {}, { keyring: null });
+    expect(forced.code).toBe(0);
+    expect(forced.io.err()).toContain('may stay valid');
+    expect(readConfig(h.env).profiles[h.id]).toBeUndefined();
+  });
+
+  it('reports a keychain entry that could not be deleted, and --force warns', async () => {
+    const fake = fakeKeyring();
+    const kc = openStore({ keyring: fake.keyring, warn: () => {}, env: h.env });
+    const t = h.core.issue();
+    await kc.set(h.id, {
+      accessToken: t.accessToken,
+      refreshToken: t.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    await h.seed({ profile: { storage: 'keychain' } });
+    await h.store.deleteFrom('file', h.id);
+    const Entry = fake.keyring.Entry;
+    const stuck = {
+      Entry: class extends Entry {
+        deletePassword(): boolean {
+          throw new Error('locked');
+        }
+      },
+    };
+    const failed = await run(['logout'], {}, { keyring: stuck });
+    expect(failed.code).toBe(1);
+    expect(lastError(failed.io).error.code).toBe('keychain_unavailable');
+    expect(readConfig(h.env).profiles[h.id]).toBeDefined();
+
+    const forced = await run(['logout', '--force'], {}, { keyring: stuck });
+    expect(forced.code).toBe(0);
+    expect(forced.io.err()).toContain('could not be removed from the OS keychain');
+    expect(readConfig(h.env).profiles[h.id]).toBeUndefined();
+  });
+
+  it('warns when both halves of an unknown-outcome sign-in fail to revoke', async () => {
+    const t = await h.seed();
+    await h.store.set(h.id, {
+      accessToken: t.accessToken,
+      refreshToken: t.refreshToken,
+      accessExpiresAt: Date.now() - 1000,
+      refreshing: { startedAt: Date.now(), refreshTokenHash: 'x' },
+    });
+    h.core.revokeStatus = 503;
+    const { code, io } = await run(['logout']);
+    expect(code).toBe(0);
+    expect(io.err()).toContain('may stay valid');
+    expect(await h.store.get(h.id)).toBeNull();
+  });
+});
+
+describe('foxnose link and symbolic links', () => {
+  it('refuses to write through a symlinked config file, leaving its target alone', async () => {
+    await h.seed();
+    const target = join(h.dir, 'config.json');
+    const before = readFileSync(target, 'utf8');
+    mkdirSync(join(cwd, '.foxnose'));
+    symlinkSync(target, join(cwd, '.foxnose', 'config.json'));
+    const { code, io } = await run(['link', '--env', 'dev']);
+    expect(code).toBe(1);
+    expect(lastError(io).error.code).toBe('unsafe_path');
+    expect(readFileSync(target, 'utf8')).toBe(before);
+  });
+
+  it('refuses a symlinked .foxnose directory', async () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'fx-else-'));
+    try {
+      symlinkSync(elsewhere, join(cwd, '.foxnose'));
+      const { code } = await run(['link', '--env', 'dev']);
+      expect(code).toBe(1);
+      expect(existsSync(join(elsewhere, 'config.json'))).toBe(false);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
   });
 });

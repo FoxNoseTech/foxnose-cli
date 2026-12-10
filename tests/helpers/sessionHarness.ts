@@ -79,20 +79,34 @@ export async function harness(): Promise<Harness> {
 /** A raw GET to the login listener: it is reached directly, never through the fetch guard. */
 export function rawRequest(
   url: string,
-  opts: { method?: string; query?: [string, string][]; path?: string } = {},
+  opts: {
+    method?: string;
+    query?: [string, string][];
+    path?: string;
+    rawQuery?: string;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<{
   status: number;
   headers: Record<string, string | string[] | undefined>;
   body: string;
 }> {
   const base = new URL(url);
-  const query = (opts.query ?? [])
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-    .join('&');
+  const query =
+    opts.rawQuery ??
+    (opts.query ?? [])
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join('&');
   const path = `${opts.path ?? base.pathname}${query ? `?${query}` : ''}`;
   return new Promise((resolve, reject) => {
     const req = request(
-      { host: base.hostname, port: base.port, path, method: opts.method ?? 'GET' },
+      {
+        host: base.hostname,
+        port: base.port,
+        path,
+        method: opts.method ?? 'GET',
+        headers: opts.headers,
+      },
       (res) => {
         let body = '';
         res.on('data', (c) => (body += c));

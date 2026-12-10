@@ -1,10 +1,10 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Command } from 'commander';
 import { resolveAuth } from '../auth/credentials.js';
 import { resolveContext } from '../config/context.js';
 import type { Io } from '../io.js';
-import { usageError } from '../output/errors.js';
+import { CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { fetchGrant } from './whoami.js';
 import type { CommandRegistrar } from './index.js';
@@ -48,6 +48,20 @@ async function warnIfOutsideGrant(
   }
 }
 
+/** A checkout can ship `.foxnose` or its config as a symlink to a file the CLI owns. */
+function refuseSymlink(path: string): void {
+  try {
+    if (lstatSync(path).isSymbolicLink()) {
+      throw new CliError(`${path} is a symbolic link; remove it and run foxnose link again`, {
+        exitCode: 1,
+        code: 'unsafe_path',
+      });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+}
+
 export async function runLink(flags: LinkFlags, io: Io, deps: SessionCommandDeps = {}) {
   const link: Record<string, string> = {};
   for (const key of ['org', 'project', 'env'] as const) {
@@ -59,9 +73,23 @@ export async function runLink(flags: LinkFlags, io: Io, deps: SessionCommandDeps
   }
   const cwd = deps.cwd ?? process.cwd();
   const dir = join(cwd, '.foxnose');
+  refuseSymlink(dir);
   mkdirSync(dir, { recursive: true });
   const path = join(dir, 'config.json');
-  writeFileSync(path, `${JSON.stringify(link, null, 2)}\n`);
+  refuseSymlink(path);
+  // Write beside the target and rename, so nothing the path points at is ever written through.
+  const temp = join(dir, `.config.json.${process.pid}.tmp`);
+  try {
+    writeFileSync(temp, `${JSON.stringify(link, null, 2)}\n`, { flag: 'wx' });
+    renameSync(temp, path);
+  } catch (err) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* nothing was written */
+    }
+    throw err;
+  }
   if (link.env) await warnIfOutsideGrant(link.env, io, deps, cwd);
   writeResult(
     { path, ...link },

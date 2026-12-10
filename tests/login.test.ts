@@ -1,4 +1,10 @@
 import { createConnection } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { openStore } from '../src/auth/storage.js';
+import { refreshLockName } from '../src/sdk/tokenSession.js';
+import { hostname } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loginCommand, deviceLabel, type LoginDeps } from '../src/commands/login.js';
 import { readConfig } from '../src/config/store.js';
@@ -22,6 +28,7 @@ async function login(
   args: string[] = [],
   over: LoginDeps = {},
   extraEnv: Record<string, string> = {},
+  insecure = true,
 ) {
   const io = h.io(extraEnv);
   let scenarioDone: Promise<void> = Promise.resolve();
@@ -38,7 +45,9 @@ async function login(
     lockOptions: { pollMs: 10 },
     ...over,
   });
-  const code = await main(['login', '--insecure-storage', ...args], io, { commands: [command] });
+  const code = await main(['login', ...(insecure ? ['--insecure-storage'] : []), ...args], io, {
+    commands: [command],
+  });
   await scenarioDone;
   if (scenarioError) throw scenarioError;
   return { code, io };
@@ -487,6 +496,233 @@ describe('foxnose login', () => {
       expect(code).toBe(2);
       expect(h.core.seen).toEqual([]);
     });
+  });
+});
+
+describe('a failure after the exchange', () => {
+  it('a malformed /oauth/me revokes the new grant and stores nothing', async () => {
+    h.core.meExtra = { organization: null };
+    const { code } = await login(async (u) => void (await approve(u)));
+    expect(code).toBe(1);
+    const grant = h.core.exchanged[0]!;
+    expect(h.core.revokeCalls).toEqual([grant.refreshToken]);
+    expect(h.core.grantAlive(grant.grant)).toBe(false);
+    expect(h.file('credentials.json')).toBeNull();
+    expect(h.file('config.json')).toBeNull();
+  });
+
+  it('failing to take the profile lock revokes the new grant', async () => {
+    // A live holder: this process, with a fresh mtime.
+    writeFileSync(
+      join(h.dir, `${refreshLockName(h.id)}.lock`),
+      JSON.stringify({ token: 'live', pid: process.pid, host: hostname(), startedAt: Date.now() }),
+    );
+    const { code, io } = await login(async (u) => void (await approve(u)), [], {
+      lockOptions: { pollMs: 10, waitMs: 100 },
+    });
+    expect(code).toBe(1);
+    expect(errorOf(io).error.message).toContain('busy');
+    const grant = h.core.exchanged[0]!;
+    expect(h.core.grantAlive(grant.grant)).toBe(false);
+    expect(await h.store.get(h.id)).toBeNull();
+  });
+});
+
+describe('rollback across storage backends', () => {
+  const failing: LoginDeps = {
+    updateConfig: async () => {
+      throw new CliError('disk full', { exitCode: 1 });
+    },
+  };
+
+  it('a keychain profile re-logged in with --insecure-storage is put back in the keychain', async () => {
+    const fake = fakeKeyring();
+    const kcStore = openStore({ keyring: fake.keyring, warn: () => {}, env: h.env });
+    const old = h.core.issue();
+    await kcStore.set(h.id, {
+      accessToken: old.accessToken,
+      refreshToken: old.refreshToken,
+      accessExpiresAt: Date.now() + 3_600_000,
+    });
+    await h.seed({ profile: { storage: 'keychain' } }).catch(() => {});
+    // `seed` stored a file entry too; start from keychain only.
+    await h.store.deleteFrom('file', h.id);
+    const before = {
+      keychain: [...fake.data.entries()],
+      creds: h.file('credentials.json'),
+      config: h.file('config.json'),
+    };
+    const { code, io } = await login(
+      async (u) => void (await approve(u)),
+      ['--insecure-storage'],
+      { ...failing, keyring: fake.keyring },
+      {},
+      false,
+    );
+    expect(code).toBe(1);
+    expect(errorOf(io).error.message).toContain('previous sign-in is unchanged');
+    expect([...fake.data.entries()]).toEqual(before.keychain);
+    expect(h.file('credentials.json')).toBe(before.creds);
+    expect(h.file('config.json')).toBe(before.config);
+    expect(readConfig(h.env).profiles[h.id]?.storage).toBe('keychain');
+    expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(false);
+  });
+
+  it('a file profile re-logged in with a keychain available is put back in the file', async () => {
+    const fake = fakeKeyring();
+    await h.seed();
+    const before = { creds: h.file('credentials.json'), config: h.file('config.json') };
+    const { code } = await login(
+      async (u) => void (await approve(u)),
+      [],
+      { ...failing, keyring: fake.keyring },
+      {},
+      false,
+    );
+    expect(code).toBe(1);
+    expect(h.file('credentials.json')).toBe(before.creds);
+    expect(h.file('config.json')).toBe(before.config);
+    expect(fake.data.size).toBe(0);
+  });
+
+  it('a first login that fails leaves no credentials file behind', async () => {
+    const { code } = await login(async (u) => void (await approve(u)), [], failing);
+    expect(code).toBe(1);
+    expect(existsSync(join(h.dir, 'credentials.json'))).toBe(false);
+  });
+
+  it('does not claim the new grant was revoked when revoking it failed', async () => {
+    h.core.revokeStatus = 503;
+    const { code, io } = await login(async (u) => void (await approve(u)), [], failing);
+    expect(code).toBe(1);
+    const message = errorOf(io).error.message as string;
+    expect(message).toContain('could not be revoked');
+    expect(message).not.toContain('The new sign-in was revoked');
+    expect(h.core.grantAlive(h.core.exchanged[0]!.grant)).toBe(true);
+  });
+
+  it('--insecure-storage works when the keychain a profile was recorded in is unreachable', async () => {
+    await h.seed({ profile: { storage: 'keychain' } });
+    await h.store.deleteFrom('file', h.id);
+    const { code } = await login(async (u) => void (await approve(u)), [], { keyring: null });
+    expect(code).toBe(0);
+    expect(readConfig(h.env).profiles[h.id]?.storage).toBe('file');
+    const reader = openStore({ keyring: null, warn: () => {}, env: h.env });
+    expect((await reader.get(h.id))?.refreshToken).toBe(h.core.exchanged[0]!.refreshToken);
+  });
+});
+
+describe('a corrupt config.json', () => {
+  it('is moved aside and login continues with an empty config', async () => {
+    writeFileSync(join(h.dir, 'config.json'), '{not json');
+    const { code, io } = await login(async (u) => void (await approve(u)));
+    expect(code).toBe(0);
+    expect(io.err()).toContain('was unreadable and was moved');
+    expect(readdirSync(h.dir).filter((f) => f.startsWith('config.json.corrupt-'))).toHaveLength(1);
+    expect(readConfig(h.env).profiles[h.id]?.user).toBe('u@example.test');
+  });
+});
+
+describe('the loopback listener', () => {
+  const rawSocket = (port: number, data: string) =>
+    new Promise<string>((resolve) => {
+      let out = '';
+      const socket = createConnection({ host: '127.0.0.1', port }, () => socket.write(data));
+      socket.on('data', (d) => (out += d));
+      socket.on('close', () => resolve(out));
+      socket.on('error', () => resolve(out));
+    });
+
+  it('answers malformed escapes with 400 and keeps waiting', async () => {
+    const statuses: number[] = [];
+    const { code } = await login(async (u) => {
+      const redirect = param(u, 'redirect_uri');
+      const state = param(u, 'state');
+      for (const rawQuery of [
+        `state=${state}&code=%ZZ&iss=${encodeURIComponent(h.core.origin)}`,
+        `state=%ZZ`,
+        `x=%E0%A4%A&state=${state}&code=c&iss=${encodeURIComponent(h.core.origin)}`,
+      ]) {
+        statuses.push((await rawRequest(redirect, { rawQuery })).status);
+      }
+      expect(h.core.count('/oauth/token')).toBe(0);
+      statuses.push((await approve(u)).status);
+    });
+    expect(code).toBe(0);
+    expect(statuses).toEqual([400, 400, 400, 200]);
+  });
+
+  it('ignores a request with another Host header, even with the right state', async () => {
+    const statuses: number[] = [];
+    const { code } = await login(async (u) => {
+      const redirect = param(u, 'redirect_uri');
+      const good = h.core.issueCode(param(u, 'code_challenge'));
+      const query: [string, string][] = [
+        ['code', good],
+        ['state', param(u, 'state')],
+        ['iss', h.core.origin],
+      ];
+      statuses.push((await rawRequest(redirect, { query, headers: { host: 'evil.test' } })).status);
+      statuses.push(
+        (await rawRequest(redirect, { query, headers: { host: 'localhost:1' } })).status,
+      );
+      statuses.push((await approve(u)).status);
+    });
+    expect(code).toBe(0);
+    expect(statuses).toEqual([404, 404, 200]);
+  });
+
+  it('puts the security headers on every response, including parser errors', async () => {
+    const heads: string[] = [];
+    await login(async (u) => {
+      const port = Number(new URL(param(u, 'redirect_uri')).port);
+      heads.push(await rawSocket(port, 'NOT HTTP AT ALL\r\n\r\n'));
+      heads.push(
+        await rawSocket(port, `GET /callback?x=%ZZ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`),
+      );
+      heads.push(
+        await rawSocket(
+          port,
+          `GET /other HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      await approve(u);
+    });
+    expect(heads).toHaveLength(3);
+    for (const head of heads) {
+      expect(head).toMatch(/^HTTP\/1\.1 (400|404)/);
+      const lower = head.toLowerCase();
+      expect(lower).toContain('cache-control: no-store');
+      expect(lower).toContain('referrer-policy: no-referrer');
+      expect(lower).toContain('x-frame-options: deny');
+      expect(lower).toContain(
+        "content-security-policy: default-src 'none'; frame-ancestors 'none'",
+      );
+    }
+  });
+
+  it('listens on 127.0.0.1 only', async () => {
+    const refused: boolean[] = [];
+    const connectable = (host: string, port: number) =>
+      new Promise<boolean>((resolve) => {
+        const socket = createConnection({ host, port });
+        socket.once('connect', () => {
+          socket.destroy();
+          resolve(true);
+        });
+        socket.once('error', () => resolve(false));
+      });
+    await login(async (u) => {
+      const port = Number(new URL(param(u, 'redirect_uri')).port);
+      expect(await connectable('127.0.0.1', port)).toBe(true);
+      expect(await connectable('::1', port)).toBe(false);
+      const external = Object.values(networkInterfaces())
+        .flat()
+        .find((i) => i && i.family === 'IPv4' && !i.internal);
+      if (external) refused.push(await connectable(external.address, port));
+      await approve(u);
+    });
+    expect(refused.every((c) => c === false)).toBe(true);
   });
 });
 

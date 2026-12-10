@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   closeSync,
+  mkdirSync,
   openSync,
   readFileSync,
   statSync,
@@ -9,7 +10,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { hostname as osHostname } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { configDir } from '../config/paths.js';
 import { CliError } from '../output/errors.js';
 
@@ -96,7 +97,16 @@ export async function withLock<T>(
     try {
       fd = openSync(lockPath, 'wx', 0o600);
     } catch (err) {
-      if (isErrno(err, 'EEXIST') || isErrno(err, 'ENOENT')) return false;
+      if (isErrno(err, 'EEXIST')) return false;
+      if (isErrno(err, 'ENOENT')) {
+        // The lock directory is gone: recreate it, and try again on the next turn.
+        try {
+          mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+        } catch {
+          /* the retry reports it, or the deadline does */
+        }
+        return false;
+      }
       throw err;
     }
     try {
@@ -148,9 +158,16 @@ export async function withLock<T>(
       fd = openSync(breakPath, 'wx', 0o600);
     } catch (err) {
       if (isErrno(err, 'EEXIST')) {
-        // A breaker that died mid-way leaves this file behind; it is abandoned when old.
+        // A breaker that died mid-way leaves this file behind; it is abandoned when old. It is
+        // removed only if it still carries the content that was seen to be old.
         try {
-          if (now() - statSync(breakPath).mtimeMs > BREAK_ABANDONED_MS) unlinkSync(breakPath);
+          const seen = readFileSync(breakPath, 'utf8');
+          if (
+            now() - statSync(breakPath).mtimeMs > BREAK_ABANDONED_MS &&
+            readFileSync(breakPath, 'utf8') === seen
+          ) {
+            unlinkSync(breakPath);
+          }
         } catch {
           /* gone already */
         }
@@ -158,6 +175,7 @@ export async function withLock<T>(
       return false;
     }
     try {
+      writeSync(fd, token);
       const stamp = new Date(now());
       try {
         utimesSync(breakPath, stamp, stamp);
@@ -174,7 +192,8 @@ export async function withLock<T>(
     } finally {
       closeSync(fd);
       try {
-        unlinkSync(breakPath);
+        // Another breaker may have judged this file abandoned and replaced it: leave theirs.
+        if (readFileSync(breakPath, 'utf8') === token) unlinkSync(breakPath);
       } catch {
         /* already gone */
       }
@@ -185,11 +204,15 @@ export async function withLock<T>(
   const deadline = now() + waitMs;
   while (!tryAcquire()) {
     const stale = staleToken();
-    if (typeof stale === 'string') {
+    if (typeof stale === 'string' && now() < deadline) {
       if (!breakStale(stale)) await sleep(Math.min(pollMs, 20));
       continue;
     }
-    if (stale === undefined) continue;
+    if (stale === undefined && now() < deadline) {
+      // The lock vanished, or its directory did: retry soon, without spinning.
+      await sleep(Math.min(pollMs, 10));
+      continue;
+    }
     if (now() >= deadline) {
       throw new CliError('Another foxnose process is busy; try again', {
         exitCode: 1,

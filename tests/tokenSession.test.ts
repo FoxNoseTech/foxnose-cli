@@ -12,6 +12,7 @@ import { installFetchGuard } from '../src/net/fetchGuard.js';
 import { RefreshOutcomeUnknown } from '../src/sdk/oauthClient.js';
 import { TokenSession, sha256Hex, withAuthRetry } from '../src/sdk/tokenSession.js';
 import { withLock } from '../src/util/lock.js';
+import { updateConfig } from '../src/config/store.js';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { MockCore } from './helpers/mockCore.js';
 
@@ -280,6 +281,43 @@ describe('a keychain that fails mid-session', () => {
     });
     expect(core.refreshCount()).toBe(1);
     expect(core.grantAlive(t.grant)).toBe(true);
+    expect(existsSync(join(dir, 'credentials.json'))).toBe(false);
+  });
+});
+
+describe('a keychain module that cannot be loaded', () => {
+  it('a keychain profile stops before the refresh request and writes no file', async () => {
+    const t = core.issue();
+    const kc = fakeKeyring();
+    const withKeychain = openStore({ keyring: kc.keyring, warn: () => {}, env });
+    await withKeychain.set(PROFILE, {
+      accessToken: t.accessToken,
+      refreshToken: t.refreshToken,
+      accessExpiresAt: Date.now() - 1000,
+    });
+    await updateConfig(
+      (c) => ({
+        ...c,
+        profiles: {
+          [PROFILE]: {
+            apiUrl: core.origin,
+            org: 'org',
+            orgName: 'O',
+            user: 'u',
+            level: 'org',
+            scope: 's',
+            expiresAt: 'x',
+            storage: 'keychain',
+          },
+        },
+      }),
+      env,
+    );
+    const noModule = openStore({ keyring: null, warn: () => {}, env });
+    await expect(session({ store: noModule }).getAccessToken()).rejects.toMatchObject({
+      code: 'keychain_unavailable',
+    });
+    expect(core.refreshCount()).toBe(0);
     expect(existsSync(join(dir, 'credentials.json'))).toBe(false);
   });
 });

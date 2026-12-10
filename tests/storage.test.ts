@@ -259,6 +259,20 @@ describe('credential store', () => {
       );
     });
 
+    it('with the keychain module missing, a keychain profile is never written to the file', async () => {
+      const id = profileId('https://x.test', 'o');
+      await record(id);
+      const store = openStore({ keyring: null, warn: () => {}, env });
+      await expect(store.set(id, tokens('1'))).rejects.toMatchObject({
+        code: 'keychain_unavailable',
+      });
+      const insecure = openStore({ keyring: null, insecureStorage: true, warn: () => {}, env });
+      await expect(insecure.set(id, tokens('1'))).rejects.toMatchObject({
+        code: 'keychain_unavailable',
+      });
+      expect(existsSync(credsPath())).toBe(false);
+    });
+
     it('an unparseable keychain entry is an error, not null', async () => {
       const { keyring, data } = fakeKeyring();
       data.set('foxnose-cli/a', '{not json');

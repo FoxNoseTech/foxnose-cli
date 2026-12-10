@@ -143,8 +143,9 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
   const keychainPresence = async (id: string): Promise<Presence> => {
     try {
       return (await keychain.get(id)) ? 'present' : 'absent';
-    } catch (err) {
-      return err instanceof KeychainModuleMissing ? 'absent' : 'unknown';
+    } catch {
+      // Including a missing module: an entry may exist that this process cannot see.
+      return 'unknown';
     }
   };
 
@@ -192,6 +193,8 @@ export function openStore(opts: OpenStoreOptions): CredentialStore {
 
       if (opts.insecureStorage) {
         // An explicit choice of the file: move the entry, and make sure no copy stays behind.
+        // If the keychain may hold the old entry but cannot be reached, it cannot be removed.
+        if (inKeychain === 'unknown' && recordedStore(id) === 'keychain') throw unreadable();
         await file.set(id, tokens);
         if (inKeychain === 'present') {
           try {

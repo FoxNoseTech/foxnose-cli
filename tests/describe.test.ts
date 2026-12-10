@@ -17,7 +17,7 @@ describe('foxnose describe', () => {
     expect(doc.exit_codes.map((c: { code: number }) => c.code)).toEqual([
       0, 1, 2, 3, 4, 5, 6, 7, 8,
     ]);
-    expect(doc.exit_codes[8].meaning).toContain('plan');
+    expect(doc.exit_codes[8].meaning).toBe('reserved');
   });
 
   it('lists every command of the program and of the resource table', async () => {

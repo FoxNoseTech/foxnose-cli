@@ -17,7 +17,7 @@ const EXIT_CODES = [
   'not found',
   'conflict',
   'rate, plan or spend limit',
-  'reserved for plan --exit-code',
+  'reserved',
 ].map((meaning, code) => ({ code, meaning }));
 
 /** Flags the program takes that commander does not register. */

@@ -6,6 +6,7 @@ import { wantsJson, writeResult } from '../output/render.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import type { TokenSession } from '../sdk/tokenSession.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import {
   oauthClient,
   openCredentialStore,
@@ -115,8 +116,7 @@ export async function runWhoami(
 
 export function whoamiCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('whoami')
+    declareMeta(program.command('whoami'), { writes: false, destructive: false })
       .description('show the current sign-in')
       .option('--api-url <url>', 'API origin')
       .option('--org <key>', 'organization')

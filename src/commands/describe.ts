@@ -3,7 +3,10 @@ import pkg from '../../package.json' with { type: 'json' };
 import type { Io } from '../io.js';
 import { writeResult } from '../output/render.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
+import { metaOf } from './meta.js';
 import { resourceSpecs } from './resources.js';
+import { findVerb } from './table.js';
 
 const EXIT_CODES = [
   'success',
@@ -46,8 +49,12 @@ function leaves(command: Command, prefix: string[] = []): { path: string[]; cmd:
 export function describeProgram(program: Command) {
   const commands = leaves(program).map(({ path, cmd }) => {
     const name = path.join(' ');
-    const flags = cmd.options.map((o) => o.flags);
     const resource = resourceSpecs.find((s) => s.name === path[0] && path.length === 2);
+    const verb = resource ? findVerb(resource, path[1] as string)?.verb : undefined;
+    const meta = verb
+      ? { writes: verb.writes, destructive: verb.destructive === true }
+      : metaOf(cmd);
+    if (!meta) throw new Error(`The command ${name} does not declare what it writes`);
     const examples = resource
       ? resource.examples.filter((e) => e.startsWith(`foxnose ${name}`))
       : (EXAMPLES[name] ?? []);
@@ -63,8 +70,9 @@ export function describeProgram(program: Command) {
       })),
       aliases: cmd.aliases(),
       examples,
-      writes: flags.some((f) => f.startsWith('--dry-run')),
-      destructive: flags.some((f) => f.startsWith('--yes')),
+      writes: meta.writes,
+      destructive: meta.destructive,
+      ...(meta.notes ? { notes: meta.notes } : {}),
     };
   });
   return {
@@ -77,8 +85,7 @@ export function describeProgram(program: Command) {
 
 export function describeCommand(): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('describe')
+    declareMeta(program.command('describe'), { writes: false, destructive: false })
       .description('print every command, its arguments and options, and the exit codes, as JSON')
       .action(() => {
         // The document is for programs: it is JSON whether or not --json was given.

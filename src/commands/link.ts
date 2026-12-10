@@ -8,6 +8,7 @@ import { CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { fetchGrant } from './whoami.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import {
   oauthClient,
   openCredentialStore,
@@ -99,8 +100,11 @@ export async function runLink(flags: LinkFlags, io: Io, deps: SessionCommandDeps
 
 export function linkCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('link')
+    declareMeta(program.command('link'), {
+      writes: true,
+      destructive: false,
+      notes: 'Writes .foxnose/config.json in the current directory.',
+    })
       .description('write .foxnose/config.json for this directory')
       .option('--org <key>', 'organization key')
       .option('--project <key>', 'project key')

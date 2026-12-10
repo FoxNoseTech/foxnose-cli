@@ -10,6 +10,7 @@ import { wantsJson } from '../output/render.js';
 import { collect, type Page } from '../sdk/paginate.js';
 import { canonical } from '../util/canonical.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import { withManagementClient } from './runner.js';
 import { resolveCommandContext, type SessionCommandDeps } from './shared.js';
 import { listVersions, selectVersions, type SchemaKind } from './versions.js';
@@ -206,8 +207,11 @@ export async function runExport(
 
 export function exportCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('export')
+    declareMeta(program.command('export'), {
+      writes: false,
+      destructive: false,
+      notes: 'With -o it writes the file, replacing one that exists.',
+    })
       .description('write the schema of an environment as YAML or JSON')
       .option('--collections <paths>', 'only these collections (dotted paths, comma separated)')
       .option('--format <format>', 'yaml or json (default yaml; json with --json)')

@@ -27,6 +27,7 @@ import { refreshLockName } from '../sdk/tokenSession.js';
 import { fingerprint, matchesEntry, type LockHandle, type StoredTokens } from '../sdk/types.js';
 import { openBrowser as defaultOpenBrowser } from '../util/openBrowser.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import {
   lockRunner,
   oauthClient,
@@ -473,8 +474,11 @@ const fingerprintOf = (held: Held) => JSON.stringify(fingerprint(held === 'unkno
 
 export function loginCommand(deps: LoginDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('login')
+    declareMeta(program.command('login'), {
+      writes: true,
+      destructive: false,
+      notes: 'Stores the sign-in; a sign-in it replaces is revoked.',
+    })
       .description('sign in through the browser')
       .option('--no-browser', 'print the URL without opening a browser')
       .option('--api-url <url>', 'API origin to sign in to')

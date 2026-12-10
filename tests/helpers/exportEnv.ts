@@ -34,6 +34,11 @@ const ver = (key: string, n: number, published: string | null, archived: string 
   archived_at: archived,
 });
 
+/**
+ * The shape core sends: every collection has `path` (its dotted path), and `parent` is the
+ * dotted path of the parent collection (core's FolderSerializer derives both from the
+ * instance path), not a key.
+ */
 const collectionRow = (key: string, path: string, over: Record<string, unknown> = {}) => ({
   key,
   name: path,

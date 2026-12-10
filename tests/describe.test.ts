@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { resourceSpecs } from '../src/commands/resources.js';
+import { describeCommand } from '../src/commands/describe.js';
 import { main } from '../src/main.js';
 import { testIo } from './helpers.js';
 
@@ -67,5 +68,38 @@ describe('foxnose describe', () => {
     const doc = await describeJson();
     const flags = doc.global_options.map((o: { flags: string }) => o.flags);
     expect(flags).toEqual(expect.arrayContaining(['--json', '--version']));
+  });
+
+  it('reports what each kind of command does to state', async () => {
+    const doc = await describeJson();
+    const by = (n: string) => doc.commands.find((c: { name: string }) => c.name === n);
+    const kind = (n: string) => [by(n).writes, by(n).destructive];
+    expect(kind('collections list')).toEqual([false, false]);
+    expect(kind('whoami')).toEqual([false, false]);
+    expect(kind('collections create')).toEqual([true, false]);
+    expect(kind('login')).toEqual([true, false]);
+    expect(kind('link')).toEqual([true, false]);
+    expect(kind('collections delete')).toEqual([true, true]);
+    expect(kind('fields remove')).toEqual([true, true]);
+    expect(kind('logout')).toEqual([true, true]);
+    expect(kind('api')).toEqual([true, true]);
+    expect(by('api').notes).toContain('METHOD');
+  });
+
+  it('every command reports both flags as booleans', async () => {
+    const doc = await describeJson();
+    for (const c of doc.commands) {
+      expect(typeof c.writes, c.name).toBe('boolean');
+      expect(typeof c.destructive, c.name).toBe('boolean');
+    }
+  });
+
+  it('refuses a command that declares nothing', async () => {
+    const io = testIo();
+    const code = await main(['describe'], io, {
+      commands: [(program) => void program.command('mystery'), describeCommand()],
+    });
+    expect(code).toBe(1);
+    expect(io.err()).toContain('mystery');
   });
 });

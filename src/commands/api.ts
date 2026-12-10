@@ -4,6 +4,7 @@ import { EXIT, CliError, usageError } from '../output/errors.js';
 import { wantsJson, writeResult } from '../output/render.js';
 import { confirmDestructive, readBody } from '../util/input.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import { DRY_RUN_NOTE, withManagementClient } from './runner.js';
 import { resolveCommandContext, type SessionCommandDeps } from './shared.js';
 
@@ -115,8 +116,12 @@ export async function runApi(
 
 export function apiCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('api')
+    declareMeta(program.command('api'), {
+      writes: true,
+      destructive: true,
+      notes:
+        'Depends on METHOD: GET only reads, DELETE is destructive and needs --yes without a terminal.',
+    })
       .description('send a request to the management API')
       .argument('<method>', METHODS.join(', '))
       .argument('<path>', 'a path on the API origin, for example /v1/<env>/locales/')

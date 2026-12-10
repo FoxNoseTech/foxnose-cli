@@ -8,6 +8,7 @@ import { fingerprint, type StoredTokens } from '../sdk/types.js';
 import type { OAuthClient } from '../sdk/oauthClient.js';
 import { refreshLockName } from '../sdk/tokenSession.js';
 import type { CommandRegistrar } from './index.js';
+import { declareMeta } from './meta.js';
 import {
   lockRunner,
   oauthClient,
@@ -148,8 +149,11 @@ async function bestEffort(oauth: OAuthClient, token: string): Promise<boolean> {
 
 export function logoutCommand(deps: SessionCommandDeps = {}): CommandRegistrar {
   return (program: Command, io: Io) => {
-    program
-      .command('logout')
+    declareMeta(program.command('logout'), {
+      writes: true,
+      destructive: true,
+      notes: 'Revokes the sign-in and removes it from this machine.',
+    })
       .description('revoke the sign-in and remove it from this machine')
       .option('--all', 'sign out of every organization on this API origin')
       .option('--force', 'remove the local sign-in even if it could not be revoked')

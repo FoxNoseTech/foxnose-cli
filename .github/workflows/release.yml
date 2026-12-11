@@ -1,0 +1,141 @@
+# Stages @foxnose/cli on npm when a GitHub release is published.
+#
+# npm trusted publishing (OIDC): no npm token is stored in this repository. The
+# trusted publisher on npmjs.com names this file and allows staging only, so the
+# release version becomes installable only after a maintainer approves it with
+# two-factor authentication (`npm stage approve` or the Staged Packages tab on
+# npmjs.com). npm adds a provenance attestation on its own.
+#
+# The `build` job runs the repository's code and dependencies without an OIDC
+# token and hands over one tarball. The `stage` job, the only one that can get an
+# npm identity, runs no repository code: it stages that tarball.
+#
+# A version can be staged once. If a run fails after the `Stage on npm` step
+# started, check `npm stage list` before running it again; a rerun of a version
+# that is already staged or published fails without changing anything.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Release matches package.json and main
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Release tag $TAG does not match package.json version $version (expected v$version)."
+            exit 1
+          fi
+          # A staged version keeps its dist-tag, and this workflow stages under latest.
+          if [ "$PRERELEASE" = "true" ] || [[ "$version" == *-* ]]; then
+            echo "::error::Pre-releases are not published by this workflow."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The release commit $GITHUB_SHA is not on main."
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      # No dependency cache in a release: every install comes from the lockfile.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm check:bundle
+
+      - name: Built CLI reports the release version
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          reported="$(node dist/foxnose.js --version)"
+          if [ "v$reported" != "$TAG" ]; then
+            echo "::error::dist/foxnose.js reports $reported, release is $TAG."
+            exit 1
+          fi
+
+      - name: Pack
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir pack
+          tarball="$(npm pack --pack-destination pack --json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8"))[0].filename)')"
+          sha256="$(sha256sum "pack/$tarball" | cut -d' ' -f1)"
+          tar -tzf "pack/$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "$tarball sha256 $sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: pack/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 30
+
+  stage:
+    needs: build
+    # Trusted publishing works on GitHub-hosted runners only.
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: pack
+
+      - name: Tarball is the one built
+        shell: bash
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: echo "$SHA256  pack/$TARBALL" | sha256sum --check
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Staging needs npm 11.15 or later, trusted publishing 11.5.1 or later.
+      - run: npm install --global npm@11.21.3
+
+      - name: Stage on npm
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: npm stage publish "./pack/$TARBALL" --access public

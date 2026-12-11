@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "description": "FoxNose command-line interface.",
   "license": "Apache-2.0",
+  "homepage": "https://foxnose.net/docs/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FoxNoseTech/foxnose-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/FoxNoseTech/foxnose-cli/issues"
+  },
   "type": "module",
   "bin": {
     "foxnose": "dist/foxnose.js"

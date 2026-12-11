@@ -3,6 +3,7 @@ import { hostname as osHostname } from 'node:os';
 import { join } from 'node:path';
 import type { Command } from 'commander';
 import { startLoopback } from '../auth/loopback.js';
+import { signedInPageUrl } from '../config/dashboard.js';
 import { newState, pkcePair } from '../auth/pkce.js';
 import {
   PartialWriteError,
@@ -180,6 +181,7 @@ export async function runLogin(flags: LoginFlags, io: Io, deps: LoginDeps = {}):
       state,
       issuer: apiUrl,
       timeoutMs: deps.timeoutMs ?? LOGIN_TIMEOUT_MS,
+      signedInUrl: signedInPageUrl(apiUrl),
     });
     let code: string;
     try {
@@ -204,29 +206,41 @@ export async function runLogin(flags: LoginFlags, io: Io, deps: LoginDeps = {}):
       }
       if (!json) io.stderr.write('Waiting for sign-in...\n');
       ({ code } = await loopback.result);
-    } finally {
+    } catch (err) {
       await loopback.close();
+      throw err;
     }
 
-    const tokens = await oauth.exchangeCode({ code, verifier, redirectUri: loopback.redirectUri });
-    const stored: StoredTokens = {
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      accessExpiresAt: Date.now() + tokens.expiresIn * 1000,
-    };
-
-    // From here the new grant is live: whatever fails must revoke it.
-    const outcome = { revoked: false };
+    // The browser that delivered the code waits for the outcome: it is answered only once the
+    // sign-in is stored, or has failed.
     let me: Me;
     try {
-      me = (await oauth.me(tokens.accessToken)) as Me;
-      const id = profileId(apiUrl, me.organization.key);
-      await lockRunner(io, deps)(refreshLockName(id), (held) =>
-        saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io, outcome, held }),
-      );
-    } catch (err) {
-      if (!outcome.revoked) await revokeQuietly(oauth, stored.refreshToken, warn);
-      throw err;
+      const tokens = await oauth.exchangeCode({
+        code,
+        verifier,
+        redirectUri: loopback.redirectUri,
+      });
+      const stored: StoredTokens = {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        accessExpiresAt: Date.now() + tokens.expiresIn * 1000,
+      };
+
+      // From here the new grant is live: whatever fails must revoke it.
+      const outcome = { revoked: false };
+      try {
+        me = (await oauth.me(tokens.accessToken)) as Me;
+        const id = profileId(apiUrl, me.organization.key);
+        await lockRunner(io, deps)(refreshLockName(id), (held) =>
+          saveLogin({ id, apiUrl, me, stored, store, oauth, flags, deps, io, outcome, held }),
+        );
+      } catch (err) {
+        if (!outcome.revoked) await revokeQuietly(oauth, stored.refreshToken, warn);
+        throw err;
+      }
+      loopback.finish('signed-in');
+    } finally {
+      await loopback.close(); // answers "failed" unless the sign-in was stored
     }
 
     writeResult(

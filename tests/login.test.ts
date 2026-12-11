@@ -13,6 +13,8 @@ import { createTokenSession } from '../src/auth/credentials.js';
 import { main } from '../src/main.js';
 import { fakeKeyring } from './helpers/fakeKeyring.js';
 import { harness, rawRequest, type Harness } from './helpers/sessionHarness.js';
+import { startLoopback } from '../src/auth/loopback.js';
+import { signedInPageUrl } from '../src/config/dashboard.js';
 
 let h: Harness;
 beforeEach(async () => {
@@ -319,12 +321,30 @@ describe('foxnose login', () => {
     }
   });
 
-  it('serves the success page', async () => {
-    let body = '';
+  it('answers the browser only once the sign-in is stored', async () => {
+    let answer: { status: number; body: string } | undefined;
+    let storedFirst = false;
     await login(async (u) => {
-      body = (await approve(u)).body;
+      answer = await approve(u);
+      storedFirst = (await h.store.get(h.id)) !== null;
     });
-    expect(body).toContain('Signed in. You can close this tab.');
+    // an API origin with no known dashboard: a local page
+    expect(answer!.status).toBe(200);
+    expect(answer!.body).toContain(
+      'Signed in to FoxNose CLI. You can return to your terminal and close this tab.',
+    );
+    expect(storedFirst).toBe(true);
+  });
+
+  it('tells the browser the sign-in failed when it could not be stored', async () => {
+    h.core.meStatus = 500;
+    let answer: { status: number; body: string } | undefined;
+    const { code } = await login(async (u) => {
+      answer = await approve(u);
+    });
+    expect(code).toBe(1);
+    expect(answer!.body).toContain('Sign-in failed. Your terminal says why.');
+    expect(answer!.body).not.toContain('Signed in');
   });
 
   describe('storing the result', () => {
@@ -1102,5 +1122,92 @@ describe('loginDefaults', () => {
       defaultEnv: 'z',
       defaultProject: 'p',
     });
+  });
+});
+
+describe('the signed-in redirect', () => {
+  it('maps each FoxNose API origin to its dashboard page, and nothing else', () => {
+    expect(signedInPageUrl('https://api.foxnose.net')).toBe(
+      'https://app.foxnose.net/cli/signed-in',
+    );
+    expect(signedInPageUrl('https://api.foxnose.net/')).toBe(
+      'https://app.foxnose.net/cli/signed-in',
+    );
+    expect(signedInPageUrl('https://staging.api.foxnose.net')).toBe(
+      'https://staging.app.foxnose.net/cli/signed-in',
+    );
+    for (const other of [
+      'http://api.foxnose.net',
+      'https://api.foxnose.net.evil.test',
+      'http://127.0.0.1:8000',
+      'nope',
+    ]) {
+      expect(signedInPageUrl(other)).toBeUndefined();
+    }
+  });
+
+  const deliver = async (signedInUrl: string | undefined, outcome?: 'signed-in' | 'failed') => {
+    const loopback = await startLoopback({
+      state: 's',
+      issuer: 'https://api.foxnose.net',
+      timeoutMs: 5000,
+      signedInUrl,
+    });
+    const answer = rawRequest(loopback.redirectUri, {
+      query: [
+        ['code', 'the-code'],
+        ['state', 's'],
+        ['iss', 'https://api.foxnose.net'],
+      ],
+    });
+    expect(await loopback.result).toEqual({ code: 'the-code' });
+    if (outcome) loopback.finish(outcome);
+    await loopback.close();
+    return answer;
+  };
+
+  it('redirects to the dashboard page once signed in, with nothing of the sign-in in it', async () => {
+    const answer = await deliver('https://app.foxnose.net/cli/signed-in', 'signed-in');
+    expect(answer.status).toBe(302);
+    expect(answer.headers.location).toBe('https://app.foxnose.net/cli/signed-in');
+    expect(answer.headers['referrer-policy']).toBe('no-referrer');
+    expect(answer.headers['cache-control']).toBe('no-store');
+  });
+
+  it('a failed sign-in stays on a local page', async () => {
+    const answer = await deliver('https://app.foxnose.net/cli/signed-in', 'failed');
+    expect(answer.status).toBe(200);
+    expect(answer.headers.location).toBeUndefined();
+    expect(answer.body).toContain('Sign-in failed');
+  });
+
+  it('the sign-in timeout stops once the code has arrived', async () => {
+    const loopback = await startLoopback({
+      state: 's',
+      issuer: 'https://api.foxnose.net',
+      timeoutMs: 50,
+      signedInUrl: 'https://app.foxnose.net/cli/signed-in',
+    });
+    const answer = rawRequest(loopback.redirectUri, {
+      query: [
+        ['code', 'c'],
+        ['state', 's'],
+        ['iss', 'https://api.foxnose.net'],
+      ],
+    });
+    await loopback.result;
+    await new Promise((r) => setTimeout(r, 150)); // a slow exchange, past the timeout
+    loopback.finish('signed-in');
+    await loopback.close();
+    expect((await answer).status).toBe(302);
+  });
+
+  it('closing without an outcome answers failed, and only the first outcome counts', async () => {
+    expect((await deliver('https://app.foxnose.net/cli/signed-in')).body).toContain(
+      'Sign-in failed',
+    );
+    const loopback = await startLoopback({ state: 's', issuer: 'i', timeoutMs: 5000 });
+    loopback.finish('signed-in'); // nothing delivered yet: a no-op
+    await loopback.close();
   });
 });

@@ -7,14 +7,28 @@ export interface LoopbackOptions {
   state: string;
   issuer: string;
   timeoutMs: number;
+  /** Where the browser goes once the sign-in is stored; without it, a local page says so. */
+  signedInUrl?: string;
 }
+
+export type LoginOutcome = 'signed-in' | 'failed';
 
 export interface Loopback {
   redirectUri: string;
   /** Settles once: the code, or a CliError. */
   result: Promise<{ code: string }>;
+  /**
+   * Answers the browser that delivered the code, once the login knows how it ended: a
+   * redirect to `signedInUrl` (or a local page) when signed in, a local page when not. Only
+   * the first call counts; `close` answers "failed" if nothing did.
+   */
+  finish(outcome: LoginOutcome): void;
   close(): Promise<void>;
 }
+
+const FLUSH_WAIT_MS = 2000;
+const SIGNED_IN = 'Signed in to FoxNose CLI. You can return to your terminal and close this tab.';
+const FAILED = 'Sign-in failed. Your terminal says why. You can close this tab.';
 
 const HEADERS = {
   'cache-control': 'no-store',
@@ -84,6 +98,28 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   // A rejection before anyone awaits the result must not crash the process.
   result.catch(() => {});
 
+  // The browser's request that delivered the code, answered once the login has ended.
+  let held: ServerResponse | undefined;
+  let finished = false;
+  // Settles once the held response has gone out (or its connection is gone).
+  let flushed: Promise<void> = Promise.resolve();
+  const finish = (outcome: LoginOutcome): void => {
+    if (finished || !held) return;
+    finished = true;
+    const res = held;
+    flushed = new Promise<void>((resolve) => {
+      res.once('finish', resolve);
+      res.once('close', resolve);
+    });
+    if (outcome === 'signed-in' && opts.signedInUrl) {
+      // the URL carries nothing of the sign-in; no-referrer keeps the callback URL from it
+      res.writeHead(302, { ...HEADERS, location: opts.signedInUrl });
+      res.end();
+    } else {
+      page(res, 200, outcome === 'signed-in' ? SIGNED_IN : FAILED);
+    }
+  };
+
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (settled) return page(res, 404, 'Not found');
     const target = req.url ?? '';
@@ -136,7 +172,9 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
             }),
       );
     }
-    page(res, 200, 'Signed in. You can close this tab.');
+    // The sign-in timeout covers the wait for the browser; from here the login has its own.
+    clearTimeout(timer);
+    held = res;
     settle({ code: codes[0] as string });
   });
   server.on('clientError', (_err, socket) => {
@@ -157,11 +195,21 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      // Let a response that is being written finish, then drop idle connections.
-      setImmediate(() => server.closeAllConnections());
-    });
+    finish('failed');
+    const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
+    // Let the held response reach the browser before any connection is dropped; a browser that
+    // stopped reading gets a bounded wait.
+    let giveUp: NodeJS.Timeout | undefined;
+    await Promise.race([
+      flushed,
+      new Promise<void>((resolve) => {
+        giveUp = setTimeout(resolve, FLUSH_WAIT_MS);
+        giveUp.unref();
+      }),
+    ]);
+    clearTimeout(giveUp);
+    server.closeAllConnections();
+    await stopped;
   };
   const timer = setTimeout(() => {
     settle(new CliError('Sign-in timed out', { exitCode: 1, code: 'timeout' }));
@@ -169,5 +217,5 @@ export async function startLoopback(opts: LoopbackOptions): Promise<Loopback> {
   }, opts.timeoutMs);
   timer.unref();
 
-  return { redirectUri: `http://127.0.0.1:${port}/callback`, result, close };
+  return { redirectUri: `http://127.0.0.1:${port}/callback`, result, finish, close };
 }

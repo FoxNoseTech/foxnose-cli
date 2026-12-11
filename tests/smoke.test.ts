@@ -6,7 +6,7 @@ describe('main', () => {
   it('prints the version and exits 0', async () => {
     const io = testIo();
     expect(await main(['--version'], io)).toBe(0);
-    expect(io.out().trim()).toBe('0.1.0');
+    expect(io.out().trim()).toBe('0.1.1');
     expect(io.err()).toBe('');
   });
 
